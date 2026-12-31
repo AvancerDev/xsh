@@ -86,7 +86,7 @@ $END
 
 $BUILTIN isolated
 $FUNCTION isolated_builtin
-$SHORT_DOC isolated [-o] [command ...]
+$SHORT_DOC isolated [-o] [-s] [command ...]
 Run a command in a sandbox.
 
 Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
@@ -94,7 +94,10 @@ Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
 sandbox (plus read-only system directories) is visible.  With -o, COMMAND
 may view the outside filesystem, but everything outside the sandbox is
 mounted read-only.  With no COMMAND, an interactive xsh is started in the
-selected mode.
+selected mode.  With -s, a mini-shell is started where every line is
+executed as if prefixed with `isolated'; with -so every line is prefixed
+with `isolated -o' instead.  The mini-shell prompt ends in
+xsh$:isolated (or xsh$:isolatedo for -so).
 
 Exit Status:
 Returns the exit status of COMMAND, or non-zero if the sandbox cannot be
@@ -141,6 +144,7 @@ $END
 
 extern char *shell_name;
 extern char *shell_version_string (void);
+extern volatile int last_command_exit_value;
 
 #if !defined (errno)
 extern int errno;
@@ -437,7 +441,7 @@ helpx_builtin (WORD_LIST *list)
 	  "  calc EXPR      Evaluate an arithmetic expression and print the result.\n"
 	  "  pyx CODE       Run inline Python 3 code (python3 -c CODE).\n"
 	  "  xsd [ARGS...]  Run sudo; xsd is an abbreviation for sudo.\n"
-	  "  isolated [-o] CMD  Run CMD in the xsh sandbox (read-only outside with -o).\n");
+	  "  isolated [-o] CMD  Run CMD in the xsh sandbox; -s/-so open a prefix mini-shell.\n");
 
   return (sh_chkwrite (EXECUTION_SUCCESS));
 }
@@ -853,6 +857,114 @@ xsd_builtin (WORD_LIST *list)
   return (result);
 }
 
+
+/* Read one line from stdin into an xmalloc'd buffer (without the trailing
+   newline).  Returns NULL at end of file when nothing was read. */
+static char *
+xsh_read_line (void)
+{
+  char *buf;
+  size_t len, cap;
+  int c;
+
+  cap = 128;
+  len = 0;
+  buf = (char *)xmalloc (cap);
+
+  while ((c = fgetc (stdin)) != EOF)
+    {
+      if (c == '\n')
+	break;
+      if (len + 1 >= cap)
+	{
+	  cap *= 2;
+	  buf = (char *)xrealloc (buf, cap);
+	}
+      buf[len++] = (char)c;
+    }
+
+  if (c == EOF && len == 0)
+    {
+      xfree (buf);
+      return ((char *)NULL);
+    }
+
+  if (len > 0 && buf[len - 1] == '\r')
+    len--;
+  buf[len] = '\0';
+  return (buf);
+}
+
+/* Mini-shell used by `isolated -s' and `isolated -so': prompt with an
+   xsh$:isolated (or xsh$:isolatedo) suffix and execute every line as if
+   it were prefixed with `isolated ' (or `isolated -o ').  Returns the
+   exit status of the last command executed. */
+static int
+xsh_isolated_shell (int open_flag)
+{
+  const char *prefix = open_flag ? "isolated -o " : "isolated ";
+  const char *suffix = open_flag ? "isolatedo" : "isolated";
+  int last_status = EXECUTION_SUCCESS;
+
+  for (;;)
+    {
+      const char *cwd = get_string_value ("PWD");
+      const char *home = get_string_value ("HOME");
+      char *line, *command, *p;
+      size_t prefix_len;
+
+      if (cwd == 0 || *cwd == '\0')
+	cwd = ".";
+
+      fprintf (stderr, "\033[1;34m");
+      if (home && strcmp (cwd, home) == 0)
+	fprintf (stderr, "~");
+      else if (home && *home && strncmp (cwd, home, strlen (home)) == 0 && cwd[strlen (home)] == '/')
+	fprintf (stderr, "~%s", cwd + strlen (home));
+      else
+	fprintf (stderr, "%s", cwd);
+      fprintf (stderr, "\033[0m xsh$:%s ", suffix);
+      fflush (stderr);
+
+      line = xsh_read_line ();
+      if (line == 0)
+	break;
+
+      p = line;
+      while (isspace ((unsigned char) *p))
+	p++;
+      if (*p != '\0')
+	{
+	  char *end = p + strlen (p);
+	  while (end > p && isspace ((unsigned char) end[-1]))
+	    *--end = '\0';
+	}
+
+      if (*p == '\0')
+	{
+	  xfree (line);
+	  continue;
+	}
+      if (STREQ (p, "exit") || STREQ (p, "quit"))
+	{
+	  xfree (line);
+	  break;
+	}
+
+      prefix_len = strlen (prefix);
+      command = (char *)xmalloc (prefix_len + strlen (p) + 1);
+      strcpy (command, prefix);
+      strcpy (command + prefix_len, p);
+      xfree (line);
+
+      /* evalstring()/parse_and_execute() takes ownership of COMMAND. */
+      evalstring (command, "isolated", SEVAL_NOHIST|SEVAL_NOOPTIMIZE);
+      last_status = last_command_exit_value;
+    }
+
+  return (last_status);
+}
+
 int
 isolated_builtin (WORD_LIST *list)
 {
@@ -860,7 +972,7 @@ isolated_builtin (WORD_LIST *list)
   char *home, *sandbox, *selfexe, *command, *origcwd;
   char cwdbuf[4096];
   struct passwd *pw;
-  int open_flag, result;
+  int open_flag, shell_flag, result;
   size_t homelen;
 
   if (list && list->next == 0 && STREQ (list->word->word, "--help"))
@@ -870,8 +982,20 @@ isolated_builtin (WORD_LIST *list)
     }
 
   open_flag = 0;
+  shell_flag = 0;
   if (list && STREQ (list->word->word, "-o"))
     {
+      open_flag = 1;
+      list = list->next;
+    }
+  else if (list && STREQ (list->word->word, "-s"))
+    {
+      shell_flag = 1;
+      list = list->next;
+    }
+  else if (list && (STREQ (list->word->word, "-so") || STREQ (list->word->word, "-os")))
+    {
+      shell_flag = 1;
       open_flag = 1;
       list = list->next;
     }
@@ -886,6 +1010,13 @@ isolated_builtin (WORD_LIST *list)
 	  return (EX_USAGE);
 	}
       builtin_error (_("%s: invalid option"), list->word->word);
+      builtin_usage ();
+      return (EX_USAGE);
+    }
+
+  if (shell_flag && list)
+    {
+      builtin_error (_("too many arguments"));
       builtin_usage ();
       return (EX_USAGE);
     }
@@ -909,6 +1040,13 @@ isolated_builtin (WORD_LIST *list)
       return (EXECUTION_FAILURE);
     }
   (void)chmod (sandbox, 0700);
+
+  if (shell_flag)
+    {
+      result = xsh_isolated_shell (open_flag);
+      xfree (sandbox);
+      return (result);
+    }
 
   selfexe = xsh_self_exe ();
 
