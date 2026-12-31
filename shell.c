@@ -830,6 +830,12 @@ main (int argc, char **argv, char **env)
   if (pretty_print_mode)
     exit_shell (pretty_print_loop ());
 
+  if (interactive_shell)
+    {
+      printf ("\033[1;36mWelcome to xsh ⚡\033[0m\n");
+      fflush (stdout);
+    }
+
   /* Read commands until exit condition. */
   reader_loop ();
   exit_shell (last_command_exit_value);

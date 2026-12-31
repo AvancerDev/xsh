@@ -1,0 +1,187 @@
+This file is mkcd.def, from which is created mkcd.c.  It implements the
+builtin "mkcd" in Bash.
+
+Copyright (C) 1987-2024 Free Software Foundation, Inc.
+
+This file is part of GNU Bash, the Bourne Again SHell.
+
+Bash is free software: you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version.
+
+Bash is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License
+along with Bash.  If not, see <http://www.gnu.org/licenses/>.
+
+$PRODUCES mkcd.c
+
+$BUILTIN mkcd
+$FUNCTION mkcd_builtin
+$SHORT_DOC mkcd dir
+Create a directory and change to it.
+
+Creates DIR (including any missing parent directories, like `mkdir -p')
+and changes the shell working directory to DIR, updating $PWD and $OLDPWD
+exactly as the `cd' builtin does.
+
+Exit Status:
+Returns 0 if the directory is created and the shell changes to it;
+non-zero otherwise.
+$END
+
+#include <config.h>
+
+#if defined (HAVE_UNISTD_H)
+#  ifdef _MINIX
+#    include <sys/types.h>
+#  endif
+#  include <unistd.h>
+#endif
+
+#include "../bashtypes.h"
+#include "posixstat.h"
+
+#include <stdio.h>
+#if defined (HAVE_STRING_H)
+#  include <string.h>
+#endif
+
+#include "../bashansi.h"
+#include "../bashintl.h"
+
+#include <errno.h>
+#include <tilde/tilde.h>
+
+#include "../shell.h"
+#include "../flags.h"
+#include "common.h"
+#include "bashgetopt.h"
+#include "builtext.h"
+
+#if !defined (errno)
+extern int errno;
+#endif /* !errno */
+
+/* Create PATH and all missing parent directories, like `mkdir -p'.
+   PATH is modified in place while creating the components, but is
+   left unchanged on return.  Returns 0 on success and -1 on failure,
+   with errno set to the underlying system call error. */
+static int
+sh_mkdir_p (char *path)
+{
+  struct stat st;
+  char *p;
+  int r, e;
+
+  /* Create each parent component.  Starting at path+1 skips a leading
+     slash (for absolute paths) or the first character (so that a
+     component is not created for a leading "." or "..").
+     Existing components are not an error. */
+  for (p = path + 1; *p; p++)
+    {
+      if (*p == '/')
+	{
+	  *p = '\0';
+	  r = mkdir (path, 0777);
+	  e = errno;
+	  *p = '/';
+	  if (r != 0 && e != EEXIST)
+	    {
+	      errno = e;
+	      return (-1);
+	    }
+	}
+    }
+
+  r = mkdir (path, 0777);
+  if (r == 0)
+    return (0);
+
+  /* An already-existing directory is also success (mkdir -p behavior);
+     an existing non-directory is an error. */
+  if (errno == EEXIST && stat (path, &st) == 0 && S_ISDIR (st.st_mode))
+    return (0);
+  if (errno == EEXIST)
+    errno = ENOTDIR;
+
+  return (-1);
+}
+
+int
+mkcd_builtin (WORD_LIST *list)
+{
+  WORD_LIST *dir, *tlist;
+  char *dirname, *expanded;
+  int opt, result;
+
+#if defined (RESTRICTED_SHELL)
+  if (restricted)
+    {
+      sh_restricted ((char *)NULL);
+      return (EXECUTION_FAILURE);
+    }
+#endif /* RESTRICTED_SHELL */
+
+  reset_internal_getopt ();
+  while ((opt = internal_getopt (list, "")) != -1)
+    {
+      switch (opt)
+	{
+	case GETOPT_HELP:
+	  builtin_help ();
+	  return (EX_USAGE);
+	default:
+	  builtin_usage ();
+	  return (EX_USAGE);
+	}
+    }
+  list = loptend;
+
+  if (list == 0)
+    {
+      builtin_error (_("missing argument"));
+      return (EX_USAGE);
+    }
+#if defined (CD_COMPLAINS)
+  else if (list->next)
+    {
+      builtin_error (_("too many arguments"));
+      return (EX_USAGE);
+    }
+#endif /* CD_COMPLAINS */
+
+  dirname = list->word->word;
+
+  if (dirname == 0 || *dirname == '\0')
+    {
+      builtin_error (_("null directory"));
+      return (EXECUTION_FAILURE);
+    }
+
+  /* Expand a leading `~' the way `cd' would see it after word
+     expansion, so `mkcd ~/newdir' creates the right directory. */
+  expanded = tilde_expand (dirname);
+
+  if (sh_mkdir_p (expanded) != 0)
+    {
+      builtin_error ("%s: %s", dirname, strerror (errno));
+      xfree (expanded);
+      return (EXECUTION_FAILURE);
+    }
+
+  /* Change to the new directory using `cd' itself (the same approach
+     `pushd' uses), so $PWD, $OLDPWD, and the shell's idea of the
+     current working directory are updated exactly as for `cd'. */
+  dir = make_word_list (make_word (expanded), (WORD_LIST *)NULL);
+  tlist = make_word_list (make_word ("--"), dir);
+  result = cd_builtin (tlist);
+  dispose_words (tlist);
+  xfree (expanded);
+
+  return (sh_chkwrite (result));
+}
