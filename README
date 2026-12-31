@@ -1,3 +1,127 @@
+xsh
+===
+
+This repository is a customized fork of GNU Bash 5.3.  The build product
+is called `xsh` instead of `bash`; after configuring and building you get
+a `./xsh` binary:
+
+    ./configure --disable-nls
+    make -j$(nproc)
+
+The original Bash documentation that follows this section still describes
+the underlying shell.  This section documents only the xsh-specific
+changes and additions.
+
+Shell identity and behavior
+---------------------------
+
+* Binary and name: `make` produces `./xsh`; shell messages, `--help`, and
+  `--version` use the xsh name ("GNU xsh").
+* Startup file: interactive shells read `~/.xshrc` instead of `~/.bashrc`.
+* Welcome banner: interactive shells print a colored
+  `Welcome to xsh` banner before the first prompt.  Non-interactive shells
+  and scripts do not print it.
+* Prompt: the default prompt shows the current directory in bold blue,
+  followed by `xsh$` (or `xsh#` for root), for example:
+
+      /home/user/project xsh$
+
+* Unknown commands: a missing command is reported as
+  `xsh: NAME: command not found` and keeps exit status 127.
+
+Added builtin commands
+----------------------
+
+Run `helpx` inside xsh at any time for a short built-in summary of the
+features below.
+
+mkcd DIR
+    Creates DIR including any missing parents (like `mkdir -p`) and then
+    changes into it using the normal `cd` logic, so `PWD` and `OLDPWD` are
+    updated as usual.  A leading `~` is expanded.  It is an error if DIR
+    already exists as a non-directory.
+
+xfetch
+    Shows a fetch-style summary: an ASCII-art `xsh` logo on the left and
+    system/shell information on the right (user@host, shell version, user,
+    directory, OS, host, kernel, kernel version, architecture, uptime).
+    `xfetch` replaces the older `sysinfo` builtin, which has been removed.
+
+calc EXPRESSION
+    Evaluates an arithmetic expression and prints the result.  The
+    expression can be one quoted argument or several words:
+
+        calc 1+1
+        calc "1 + 2 * 3"
+        calc "(2+3)*4"
+
+    Supported operators are `+`, `-`, `*`, `/`, `%`, `**` with integer
+    exponents, parentheses, unary `+`/`-`, and decimal numbers.  Invalid
+    expressions and division by zero are reported as errors.
+
+pyx CODE
+    Runs inline Python 3 code by joining its arguments with spaces and
+    executing them with `python3 -c`:
+
+        pyx 'print("Hello, World!")'
+
+    The exit status of Python is propagated.  If `python3` is not found,
+    `pyx` prints a warning (`pyx: python3: command not found`) and returns
+    127.
+
+xsd [ARGS...]
+    Short alias for `sudo`: every argument is forwarded to `sudo`.  In
+    particular, `xsd -v` validates/refreshes sudo credentials, exactly
+    like `sudo -v` (it may prompt for your password on the terminal).
+
+isolated [-o] [command ...]
+    Runs a command in a sandbox rooted at `~/.config/xsh/sandbox`
+    (created with mode 0700 if necessary).  The command is started with
+    `unshare --user --map-root-user --mount`, then a small setup script
+    prepares the mount namespace before an inner xsh executes the command.
+    If `unshare`/user namespaces are unavailable, the command is not run.
+
+    Without `-o` the sandbox is closed: a minimal root is assembled with
+    read-only bind mounts of the system directories (`/usr`, `/lib`,
+    `/lib64`, `/bin`, `/sbin`, `/etc`, `/dev`), a fresh tmpfs `/tmp`, and
+    the sandbox bind-mounted at `/home/user`; the process is then chrooted
+    there.  Inside, your home/working directory is the sandbox, the host
+    filesystem is unreachable, and writes are only possible inside the
+    sandbox (and the private `/tmp`).  For example, `isolated ls` lists
+    the sandbox, while `isolated cd Scaricati` cannot leave it.
+
+    With `-o` ("open") there is no chroot: the outside filesystem remains
+    visible and the starting directory is the directory you invoked the
+    command from, but everything outside the sandbox is remounted
+    read-only.  You can look around and `cd` outside (for example to view
+    `~/Scaricati`), yet writes outside the sandbox fail with a read-only
+    file system error; writes inside `~/.config/xsh/sandbox` still work.
+
+    With no command, `isolated` (or `isolated -o`) starts an interactive
+    inner xsh in the selected mode.  A single quoted compound argument,
+    such as `isolated -o "cd Scaricati; pwd; ls"`, is passed to the inner
+    shell as code; otherwise arguments are quoted and preserved.
+
+isolated -s / isolated -so
+    Mini-shells that run in the invoking shell.  Every line you type is
+    executed as if prefixed with `isolated` (`-s`) or `isolated -o`
+    (`-so`; `-os` is accepted as an alias).  You can tell which mode you
+    are in from the prompt suffix: `xsh$:isolated` for `-s` and
+    `xsh$:isolatedo` for `-so`.  Type `exit` or `quit`, or send EOF
+    (Ctrl-D), to leave; the builtin returns the last command status.
+    Because each line is a fresh isolated invocation, a `cd` typed in the
+    mini-shell does not persist to the next line.
+
+Notes
+-----
+
+* `isolated` requires Linux, util-linux `unshare`, and unprivileged user
+  namespaces.  It is a practical sandbox for everyday commands, not a
+  complete security boundary against a hostile kernel-level attacker.
+* Other than the changes above, the shell remains GNU Bash: scripts,
+  builtins, job control (where supported), and option behavior are those
+  of Bash 5.3 unless documented here.
+
 Introduction
 ============
 
