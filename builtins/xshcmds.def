@@ -1,5 +1,6 @@
 This file is xshcmds.def, from which is created xshcmds.c.  It implements
-the xsh-specific builtins "helpx", "calc", "pyx", and "xsd" in Bash.
+the xsh-specific builtins "helpx", "calc", "pyx", "xsd", "xfetch", and
+the "isolated" sandbox builtin in Bash.
 
 Copyright (C) 1987-2024 Free Software Foundation, Inc.
 
@@ -71,6 +72,35 @@ Exit Status:
 Returns the exit status of sudo.
 $END
 
+$BUILTIN xfetch
+$FUNCTION xfetch_builtin
+$SHORT_DOC xfetch
+Show a fetch-style system summary.
+
+Displays an ASCII xsh logo next to information about the current user,
+the shell version, and the operating system and kernel.
+
+Exit Status:
+Returns 0 unless an invalid option or argument is supplied.
+$END
+
+$BUILTIN isolated
+$FUNCTION isolated_builtin
+$SHORT_DOC isolated [-o] [command ...]
+Run a command in a sandbox.
+
+Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
+-o, COMMAND runs in an isolated mount namespace and chroot where only the
+sandbox (plus read-only system directories) is visible.  With -o, COMMAND
+may view the outside filesystem, but everything outside the sandbox is
+mounted read-only.  With no COMMAND, an interactive xsh is started in the
+selected mode.
+
+Exit Status:
+Returns the exit status of COMMAND, or non-zero if the sandbox cannot be
+created.
+$END
+
 #include <config.h>
 
 #if defined (HAVE_UNISTD_H)
@@ -87,7 +117,13 @@ $END
 #include <ctype.h>
 #include <signal.h>
 #include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
+
+#if defined (HAVE_PWD_H)
+#  include <pwd.h>
+#endif
 
 #if defined (HAVE_STRING_H)
 #  include <string.h>
@@ -102,6 +138,9 @@ $END
 #include "common.h"
 #include "bashgetopt.h"
 #include "builtext.h"
+
+extern char *shell_name;
+extern char *shell_version_string (void);
 
 #if !defined (errno)
 extern int errno;
@@ -232,6 +271,147 @@ xsh_run_external (const char *command_name, const char *program,
   return (EXECUTION_FAILURE);
 }
 
+
+/* Create PATH and any missing parents (like mkcd's mkdir -p).  PATH is
+   temporarily modified while creating components. */
+static int
+xsh_mkdir_p (char *path)
+{
+  struct stat st;
+  char *p;
+  int r, e;
+
+  for (p = path + 1; *p; p++)
+    {
+      if (*p == '/')
+	{
+	  *p = '\0';
+	  r = mkdir (path, 0755);
+	  e = errno;
+	  *p = '/';
+	  if (r != 0 && e != EEXIST)
+	    {
+	      errno = e;
+	      return (-1);
+	    }
+	}
+    }
+
+  r = mkdir (path, 0700);
+  if (r == 0)
+    return (0);
+  if (errno == EEXIST && stat (path, &st) == 0 && S_ISDIR (st.st_mode))
+    return (0);
+  if (errno == EEXIST)
+    errno = ENOTDIR;
+  return (-1);
+}
+
+/* Join the words in LIST into one xmalloc'd string, quoting each word
+   with double quotes so that the result can be parsed as a shell command. */
+static char *
+xsh_shell_quote_join (WORD_LIST *list)
+{
+  WORD_LIST *wl;
+  char *result, *p;
+  const char *w;
+  size_t len;
+
+  len = 1;
+  for (wl = list; wl; wl = wl->next)
+    {
+      if (wl != list)
+	len += 1;
+      len += 2;
+      for (w = wl->word->word; *w; w++)
+	len += (*w == '"' || *w == '\\' || *w == '$' || *w == '`') ? 2 : 1;
+    }
+
+  result = (char *)xmalloc (len);
+  p = result;
+
+  for (wl = list; wl; wl = wl->next)
+    {
+      if (p != result)
+	*p++ = ' ';
+      *p++ = '"';
+      for (w = wl->word->word; *w; w++)
+	{
+	  if (*w == '"' || *w == '\\' || *w == '$' || *w == '`')
+	    *p++ = '\\';
+	  *p++ = *w;
+	}
+      *p++ = '"';
+    }
+
+  *p = '\0';
+  return (result);
+}
+
+static char *
+xsh_self_exe (void)
+{
+  char buf[4096];
+  ssize_t n;
+
+  n = readlink ("/proc/self/exe", buf, sizeof (buf) - 1);
+  if (n >= 0)
+    {
+      buf[n] = '\0';
+      return (savestring (buf));
+    }
+  return (savestring (shell_name));
+}
+
+/* Setup script run by unshare(1) for a normal (closed) isolated command.
+   Arguments: $1 = host sandbox directory, $2 = host xsh binary, $3 = command.
+   Only the sandbox (bind-mounted at /home/user) is writable; the system
+   directories are bind-mounted read-only and the host root is not reachable
+   after the chroot, so the command cannot leave the sandbox. */
+static const char xsh_isolated_setup[] =
+  "PATH=/usr/sbin:/usr/bin:/bin:/sbin\n"
+  "export PATH\n"
+  "set -eu\n"
+  "sandbox=$1\n"
+  "selfexe=$2\n"
+  "cmd=$3\n"
+  "mount --make-rprivate /\n"
+  "root=$(mktemp -d)\n"
+  "mkdir -p \"$root/usr\" \"$root/lib\" \"$root/lib64\" \"$root/bin\" \"$root/sbin\" \"$root/etc\" \"$root/dev\" \"$root/proc\" \"$root/tmp\" \"$root/home/user\"\n"
+  ": > \"$root/xsh\"\n"
+  "for d in usr lib lib64 bin sbin etc; do\n"
+  "  if [ -e \"/$d\" ]; then\n"
+  "    mount --rbind \"/$d\" \"$root/$d\" 2>/dev/null || mount --bind \"/$d\" \"$root/$d\" 2>/dev/null || true\n"
+  "    mount -o remount,ro,bind \"$root/$d\" 2>/dev/null || true\n"
+  "  fi\n"
+  "done\n"
+  "if [ -e /dev ]; then mount --bind /dev \"$root/dev\" 2>/dev/null || true; fi\n"
+  "mount --bind \"$sandbox\" \"$root/home/user\"\n"
+  "mount --bind \"$selfexe\" \"$root/xsh\"\n"
+  "mount -o remount,ro,bind \"$root/xsh\" 2>/dev/null || true\n"
+  "mount -t tmpfs -o mode=1777 tmpfs \"$root/tmp\" 2>/dev/null || true\n"
+  "HOME=/home/user XSH_ISOLATED=1 exec chroot \"$root\" /bin/sh -c 'cd /home/user || exit 1; if [ -n \"$1\" ]; then exec /xsh -c \"$1\"; else exec /xsh; fi' sh \"$cmd\"\n";
+
+/* Setup script for `isolated -o': the whole outside filesystem stays
+   visible, but it is remounted read-only; only the sandbox directory
+   (bind-mounted separately) remains writable. */
+static const char xsh_isolated_open_setup[] =
+  "PATH=/usr/sbin:/usr/bin:/bin:/sbin\n"
+  "export PATH\n"
+  "set -eu\n"
+  "sandbox=$1\n"
+  "selfexe=$2\n"
+  "cmd=$3\n"
+  "origcwd=$4\n"
+  "mount --make-rprivate /\n"
+  "mount --bind \"$sandbox\" \"$sandbox\"\n"
+  "mount -o remount,ro,bind / 2>/dev/null || true\n"
+  "if mountpoint -q /tmp 2>/dev/null; then mount -o remount,ro,bind /tmp 2>/dev/null || true; fi\n"
+  "mount -o remount,rw,bind \"$sandbox\"\n"
+  "cd \"$origcwd\"\n"
+  "export XSH_ISOLATED=1 XSH_ISOLATED_OPEN=1\n"
+  "if [ -n \"$cmd\" ]; then exec \"$selfexe\" -c \"$cmd\"; else exec \"$selfexe\"; fi\n";
+
 int
 helpx_builtin (WORD_LIST *list)
 {
@@ -253,10 +433,112 @@ helpx_builtin (WORD_LIST *list)
 	  "Built-in commands:\n"
 	  "  helpx          Show this custom help message.\n"
 	  "  mkcd DIR       Create DIR, including parents, and change into it.\n"
-	  "  sysinfo        Show the current user, working directory, OS, kernel and architecture.\n"
+	  "  xfetch         Show a fetch-style summary of the xsh shell and system.\n"
 	  "  calc EXPR      Evaluate an arithmetic expression and print the result.\n"
 	  "  pyx CODE       Run inline Python 3 code (python3 -c CODE).\n"
-	  "  xsd [ARGS...]  Run sudo; xsd is an abbreviation for sudo.\n");
+	  "  xsd [ARGS...]  Run sudo; xsd is an abbreviation for sudo.\n"
+	  "  isolated [-o] CMD  Run CMD in the xsh sandbox (read-only outside with -o).\n");
+
+  return (sh_chkwrite (EXECUTION_SUCCESS));
+}
+
+int
+xfetch_builtin (WORD_LIST *list)
+{
+  static const char * const logo[] = {
+    "#   #  #### #   #",
+    " # #  #     #   #",
+    "  #    #### #####",
+    " # #      # #   #",
+    "#   # ####  #   #"
+  };
+  struct utsname un;
+  struct passwd *pw;
+  const char *user, *cwd;
+  char *cwd_alloc;
+  char info[12][256];
+  char uptime[64];
+  int ninfo, have_uname, have_uptime, i, rows;
+
+  if (xsh_no_arguments (list) == 0)
+    return (EX_USAGE);
+
+  cwd_alloc = (char *)NULL;
+  have_uptime = 0;
+  uptime[0] = '\0';
+
+  user = get_string_value ("USER");
+  if (user == 0 || *user == '\0')
+    {
+      pw = getpwuid (getuid ());
+      user = (pw && pw->pw_name) ? pw->pw_name : _("unknown");
+    }
+
+  cwd = the_current_working_directory;
+  if (cwd == 0)
+    {
+      cwd_alloc = get_working_directory ("xfetch");
+      cwd = cwd_alloc;
+    }
+  if (cwd == 0)
+    cwd = _("unknown");
+
+  have_uname = (uname (&un) == 0);
+
+  {
+    FILE *fp = fopen ("/proc/uptime", "r");
+    if (fp != NULL)
+      {
+	double secs;
+	if (fscanf (fp, "%lf", &secs) == 1)
+	  {
+	    long total = (long) secs;
+	    long days = total / 86400;
+	    long hours = (total % 86400) / 3600;
+	    long mins = (total % 3600) / 60;
+	    long secs_rem = total % 60;
+
+	    if (days > 0)
+	      snprintf (uptime, sizeof (uptime), "%ldd %02ldh %02ldm", days, hours, mins);
+	    else if (hours > 0)
+	      snprintf (uptime, sizeof (uptime), "%ldh %02ldm", hours, mins);
+	    else if (mins > 0)
+	      snprintf (uptime, sizeof (uptime), "%ldm %02lds", mins, secs_rem);
+	    else
+	      snprintf (uptime, sizeof (uptime), "%lds", secs_rem);
+	    have_uptime = 1;
+	  }
+	fclose (fp);
+      }
+  }
+
+  ninfo = 0;
+  snprintf (info[ninfo++], sizeof (info[0]), "%s@%s", user,
+	    have_uname ? un.nodename : _("unknown"));
+  snprintf (info[ninfo++], sizeof (info[0]), "Shell: xsh %s", shell_version_string ());
+  snprintf (info[ninfo++], sizeof (info[0]), "User: %s", user);
+  snprintf (info[ninfo++], sizeof (info[0]), "Directory: %s", cwd);
+  snprintf (info[ninfo++], sizeof (info[0]), "OS: %s", have_uname ? un.sysname : _("unknown"));
+  snprintf (info[ninfo++], sizeof (info[0]), "Host: %s", have_uname ? un.nodename : _("unknown"));
+  snprintf (info[ninfo++], sizeof (info[0]), "Kernel: %s", have_uname ? un.release : _("unknown"));
+  snprintf (info[ninfo++], sizeof (info[0]), "Kernel version: %s", have_uname ? un.version : _("unknown"));
+  snprintf (info[ninfo++], sizeof (info[0]), "Architecture: %s", have_uname ? un.machine : _("unknown"));
+  if (have_uptime)
+    snprintf (info[ninfo++], sizeof (info[0]), "Uptime: %s", uptime);
+
+  if (cwd_alloc)
+    xfree (cwd_alloc);
+
+  rows = (int) (sizeof (logo) / sizeof (logo[0]));
+  if (ninfo > rows)
+    rows = ninfo;
+
+  for (i = 0; i < rows; i++)
+    {
+      const char *left = (i < (int) (sizeof (logo) / sizeof (logo[0]))) ? logo[i] : "";
+      const char *right = (i < ninfo) ? info[i] : "";
+      printf ("\033[1;34m%-24s\033[0m %s\n", left, right);
+    }
 
   return (sh_chkwrite (EXECUTION_SUCCESS));
 }
@@ -567,6 +849,103 @@ xsd_builtin (WORD_LIST *list)
 
   /* make_builtin_argv with alloc=0: only the array itself is ours to free. */
   xfree (argv);
+
+  return (result);
+}
+
+int
+isolated_builtin (WORD_LIST *list)
+{
+  char *argv[14];
+  char *home, *sandbox, *selfexe, *command, *origcwd;
+  char cwdbuf[4096];
+  struct passwd *pw;
+  int open_flag, result;
+  size_t homelen;
+
+  if (list && list->next == 0 && STREQ (list->word->word, "--help"))
+    {
+      builtin_help ();
+      return (EX_USAGE);
+    }
+
+  open_flag = 0;
+  if (list && STREQ (list->word->word, "-o"))
+    {
+      open_flag = 1;
+      list = list->next;
+    }
+  if (list && STREQ (list->word->word, "--"))
+    list = list->next;
+
+  if (list && list->word->word[0] == '-' && list->word->word[1] != '\0')
+    {
+      if (STREQ (list->word->word, "--help"))
+	{
+	  builtin_help ();
+	  return (EX_USAGE);
+	}
+      builtin_error (_("%s: invalid option"), list->word->word);
+      builtin_usage ();
+      return (EX_USAGE);
+    }
+
+  home = get_string_value ("HOME");
+  if (home == 0 || *home == '\0')
+    {
+      pw = getpwuid (getuid ());
+      home = (pw && pw->pw_dir) ? pw->pw_dir : (char *)".";
+    }
+
+  homelen = strlen (home);
+  sandbox = (char *)xmalloc (homelen + 32);
+  strcpy (sandbox, home);
+  strcat (sandbox, "/.config/xsh/sandbox");
+
+  if (xsh_mkdir_p (sandbox) != 0)
+    {
+      builtin_error ("%s: %s", sandbox, strerror (errno));
+      xfree (sandbox);
+      return (EXECUTION_FAILURE);
+    }
+  (void)chmod (sandbox, 0700);
+
+  selfexe = xsh_self_exe ();
+
+  if (getcwd (cwdbuf, sizeof (cwdbuf)) == 0)
+    strcpy (cwdbuf, ".");
+  origcwd = savestring (cwdbuf);
+
+  if (list == 0)
+    command = savestring ("");
+  else if (list->next == 0 && strpbrk (list->word->word, ";|&\n") != NULL)
+    /* A single quoted compound command, e.g. "cd ..; pwd": pass it through
+       to the inner shell as code instead of as one command name. */
+    command = savestring (list->word->word);
+  else
+    command = xsh_shell_quote_join (list);
+
+  argv[0] = (char *)"unshare";
+  argv[1] = (char *)"--user";
+  argv[2] = (char *)"--map-root-user";
+  argv[3] = (char *)"--mount";
+  argv[4] = (char *)"--fork";
+  argv[5] = (char *)"/bin/sh";
+  argv[6] = (char *)"-c";
+  argv[7] = (char *) (open_flag ? xsh_isolated_open_setup : xsh_isolated_setup);
+  argv[8] = (char *)"sh";
+  argv[9] = sandbox;
+  argv[10] = selfexe;
+  argv[11] = command;
+  argv[12] = origcwd;
+  argv[13] = (char *)NULL;
+
+  result = xsh_run_external ("isolated", "unshare", argv);
+
+  xfree (command);
+  xfree (origcwd);
+  xfree (selfexe);
+  xfree (sandbox);
 
   return (result);
 }
