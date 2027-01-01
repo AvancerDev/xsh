@@ -419,7 +419,7 @@ static const char xsh_isolated_setup[] =
   "    ln -s \"$(readlink \"/$d\")\" \"$root/$d\" 2>/dev/null || mkdir -p \"$root/$d\"\n"
   "  elif [ -d \"/$d\" ]; then\n"
   "    mkdir -p \"$state/upper-$d\" \"$state/work-$d\" \"$root/$d\"\n"
-  "    find \"/$d\" -type d -maxdepth 4 2>/dev/null | while IFS= read -r dir; do mkdir -p \"$state/upper-$d${dir#/$d}\" 2>/dev/null || true; done\n"
+  "    (cd \"/$d\" && find . -type d -maxdepth 4 -print0 2>/dev/null | tar --no-same-owner --no-recursion --null -T - -cf - 2>/dev/null) | tar --no-same-owner -xpf - -C \"$state/upper-$d\" 2>/dev/null || true\n"
   "    if ! mount -t overlay overlay -o \"lowerdir=/$d,upperdir=$state/upper-$d,workdir=$state/work-$d\" \"$root/$d\" 2>/dev/null; then\n"
   "      mount --rbind \"/$d\" \"$root/$d\" 2>/dev/null || mount --bind \"/$d\" \"$root/$d\" 2>/dev/null || true\n"
   "      mount -o remount,ro,bind \"$root/$d\" 2>/dev/null || true\n"
@@ -448,7 +448,7 @@ static const char xsh_isolated_setup[] =
   "mount --bind \"$selfexe\" \"$root/xsh\"\n"
   "mount -o remount,ro,bind \"$root/xsh\" 2>/dev/null || true\n"
   "mount -t tmpfs -o mode=1777 tmpfs \"$root/tmp\" 2>/dev/null || true\n"
-  "HOME=/home/user XSH_ISOLATED=1 TMPDIR=/tmp XDG_RUNTIME_DIR=/run/user/0 exec chroot \"$root\" /bin/sh -c '\n"
+  "HOME=/home/user XSH_ISOLATED=1 XSH_ISOLATED_ROOT=/home/user TMPDIR=/tmp XDG_RUNTIME_DIR=/run/user/0 exec chroot \"$root\" /bin/sh -c '\n"
   "cd /home/user || exit 1\n"
   "if [ -n \"$1\" ]; then set -- /xsh -c \"$1\"; else set -- /xsh; fi\n"
   "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n"
@@ -982,13 +982,22 @@ xsh_stdio_ok_for_isolated (int allow_stdin_regular)
 }
 
 /* Return an xmalloc'd path to ~/.config/xsh/sandbox, creating it (0700)
-   if necessary, or NULL (with an error printed) on failure. */
+   if necessary, or NULL (with an error printed) on failure.  When already
+   inside a closed isolated shell, XSH_ISOLATED_ROOT points at the current
+   home (the sandbox bind mount): reuse it instead of appending
+   /.config/xsh/sandbox again, so a nested `isolated' works on the same
+   sandbox directory rather than creating a nested .config tree inside it. */
 static char *
 xsh_sandbox_dir (void)
 {
-  char *home, *sandbox;
+  char *home, *sandbox, *isolated_root;
   struct passwd *pw;
   size_t homelen;
+
+  isolated_root = get_string_value ("XSH_ISOLATED_ROOT");
+  if (isolated_root && isolated_root[0] == '/' &&
+      get_string_value ("XSH_ISOLATED"))
+    return (savestring (isolated_root));
 
   home = get_string_value ("HOME");
   if (home == 0 || *home == '\0')
