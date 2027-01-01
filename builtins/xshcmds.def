@@ -1078,8 +1078,11 @@ xsh_sandbox_dir (void)
 # ifndef LANDLOCK_ACCESS_FS_REFER
 #  define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
 # endif
-# if !defined (XSH_HAVE_LANDLOCK_H) && !defined (LANDLOCK_ACCESS_FS_IOCTL_DEV)
-#  define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 14)
+# ifndef LANDLOCK_ACCESS_FS_TRUNCATE
+#  define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_IOCTL_DEV
+#  define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
 # endif
 # if !defined (SYS_landlock_create_ruleset)
 #  define SYS_landlock_create_ruleset 444
@@ -1125,17 +1128,18 @@ xsh_landlock_read_mask (void)
   return (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
 }
 
+/* LANDLOCK_ACCESS_FS_TRUNCATE exists since ABI 3.  Including a right
+   that the running kernel does not know yet makes
+   landlock_create_ruleset fail with EINVAL, so the gate must be exact:
+   REFER needs ABI >= 2, TRUNCATE needs ABI >= 3, IOCTL_DEV needs
+   ABI >= 5. */
 static unsigned long long
 xsh_landlock_truncate_mask (int abi)
 {
   unsigned long long mask = 0;
 
-#if defined (LANDLOCK_ACCESS_FS_TRUNCATE)
-  if (abi >= 5)
+  if (abi >= 3)
     mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-#else
-  (void)abi;
-#endif
   return (mask);
 }
 
@@ -1144,12 +1148,8 @@ xsh_landlock_ioctl_mask (int abi)
 {
   unsigned long long mask = 0;
 
-#if defined (LANDLOCK_ACCESS_FS_IOCTL_DEV)
-  if (abi >= 3)
+  if (abi >= 5)
     mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-#else
-  (void)abi;
-#endif
   return (mask);
 }
 
@@ -1164,17 +1164,16 @@ xsh_landlock_write_mask (int abi)
          LANDLOCK_ACCESS_FS_REMOVE_DIR |
          LANDLOCK_ACCESS_FS_REMOVE_FILE;
 
-  if (abi <= 1)
-    mask |= (1ULL << 6) | (1ULL << 7);   /* CREATE_FILE | CREATE_DIR (ABI 1) */
-  else
-    mask |= LANDLOCK_ACCESS_FS_MAKE_CHAR |
-            LANDLOCK_ACCESS_FS_MAKE_DIR |
-            LANDLOCK_ACCESS_FS_MAKE_REG |
-            LANDLOCK_ACCESS_FS_MAKE_SOCK |
-            LANDLOCK_ACCESS_FS_MAKE_FIFO |
-            LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-            LANDLOCK_ACCESS_FS_MAKE_SYM |
-            LANDLOCK_ACCESS_FS_REFER;
+  /* The MAKE_* rights exist since ABI 1; REFER was added in ABI 2. */
+  mask |= LANDLOCK_ACCESS_FS_MAKE_CHAR |
+          LANDLOCK_ACCESS_FS_MAKE_DIR |
+          LANDLOCK_ACCESS_FS_MAKE_REG |
+          LANDLOCK_ACCESS_FS_MAKE_SOCK |
+          LANDLOCK_ACCESS_FS_MAKE_FIFO |
+          LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+          LANDLOCK_ACCESS_FS_MAKE_SYM;
+  if (abi >= 2)
+    mask |= LANDLOCK_ACCESS_FS_REFER;
 
   mask |= xsh_landlock_truncate_mask (abi);
   mask |= xsh_landlock_ioctl_mask (abi);
@@ -1197,6 +1196,26 @@ xsh_landlock_dev_mask (int abi)
           LANDLOCK_ACCESS_FS_WRITE_FILE |
           xsh_landlock_truncate_mask (abi) |
           xsh_landlock_ioctl_mask (abi));
+}
+
+/* Canonical filesystem-right bits supported by each Landlock ABI:
+   bits 0-12 since ABI 1, REFER (bit 13) since ABI 2, TRUNCATE (bit 14)
+   since ABI 3, IOCTL_DEV (bit 15) since ABI 5.  Intersecting every mask
+   with this table makes the ruleset immune to build headers that are
+   newer than the running kernel: an unsupported bit in
+   handled_access_fs would make landlock_create_ruleset fail EINVAL. */
+static unsigned long long
+xsh_landlock_supported_mask (int abi)
+{
+  unsigned long long mask = (1ULL << 13) - 1;   /* bits 0..12: ABI 1 */
+
+  if (abi >= 2)
+    mask |= (1ULL << 13);   /* REFER */
+  if (abi >= 3)
+    mask |= (1ULL << 14);   /* TRUNCATE */
+  if (abi >= 5)
+    mask |= (1ULL << 15);   /* IOCTL_DEV */
+  return (mask);
 }
 
 static int
@@ -1247,7 +1266,7 @@ xsh_landlock_apply (int open_mode, const char *sandbox)
 #if defined (__linux__) && defined (SYS_landlock_create_ruleset) && \
     defined (SYS_landlock_add_rule) && defined (SYS_landlock_restrict_self)
   xsh_landlock_ruleset_attr_t attr;
-  unsigned long long read_exec_mask, full_mask, dev_mask;
+  unsigned long long read_exec_mask, full_mask, dev_mask, supported_mask;
   int abi, ruleset_fd;
 
   abi = (int)syscall (SYS_landlock_create_ruleset, (void *)0, 0,
@@ -1259,9 +1278,11 @@ xsh_landlock_apply (int open_mode, const char *sandbox)
       return (EXECUTION_FAILURE);
     }
 
-  read_exec_mask = xsh_landlock_read_mask () | LANDLOCK_ACCESS_FS_EXECUTE;
-  full_mask = xsh_landlock_full_mask (abi);
-  dev_mask = xsh_landlock_dev_mask (abi);
+  supported_mask = xsh_landlock_supported_mask (abi);
+  read_exec_mask = (xsh_landlock_read_mask () |
+                    LANDLOCK_ACCESS_FS_EXECUTE) & supported_mask;
+  full_mask = xsh_landlock_full_mask (abi) & supported_mask;
+  dev_mask = xsh_landlock_dev_mask (abi) & supported_mask;
 
   attr.handled_access_fs = read_exec_mask | full_mask | dev_mask;
   ruleset_fd = (int)syscall (SYS_landlock_create_ruleset, &attr,
