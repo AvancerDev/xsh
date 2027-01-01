@@ -96,6 +96,14 @@ isolated [-o] [command ...]
     read-only.  You can look around and `cd` outside (for example to view
     `~/Scaricati`), yet writes outside the sandbox fail with a read-only
     file system error; writes inside `~/.config/xsh/sandbox` still work.
+    As hardening, `isolated` rejects invocations whose standard streams are
+    redirected to regular files outside the sandbox, closes inherited extra
+    file descriptors, and drops capabilities (`setpriv` when available,
+    including `--no-new-privs`) before running the inner command, so
+    sandboxed code cannot remount the outside filesystem read-write or
+    regain privileges.  Mini-shell (`-s`/`-so`) lines are executed inside
+    the sandbox rather than parsed by the calling shell, so their
+    redirections apply inside the sandbox.
 
     With no command, `isolated` (or `isolated -o`) starts an interactive
     inner xsh in the selected mode.  A single quoted compound argument,

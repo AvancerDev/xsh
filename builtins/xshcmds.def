@@ -94,10 +94,15 @@ Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
 sandbox (plus read-only system directories) is visible.  With -o, COMMAND
 may view the outside filesystem, but everything outside the sandbox is
 mounted read-only.  With no COMMAND, an interactive xsh is started in the
-selected mode.  With -s, a mini-shell is started where every line is
+selected mode.  Standard streams redirected to regular files are
+rejected, extra inherited file descriptors are closed, and capabilities
+are dropped before the inner command runs.  With -s, a mini-shell is
+started where every line is
 executed as if prefixed with `isolated'; with -so every line is prefixed
 with `isolated -o' instead.  The mini-shell prompt ends in
-xsh$:isolated (or xsh$:isolatedo for -so).
+xsh$:isolated (or xsh$:isolatedo for -so).  Mini-shell lines are
+executed inside the sandbox, so their redirections apply there, not in
+the calling shell.
 
 Exit Status:
 Returns the exit status of COMMAND, or non-zero if the sandbox cannot be
@@ -144,7 +149,6 @@ $END
 
 extern char *shell_name;
 extern char *shell_version_string (void);
-extern volatile int last_command_exit_value;
 
 #if !defined (errno)
 extern int errno;
@@ -212,10 +216,10 @@ xsh_join_words (WORD_LIST *list)
    the child's exit status, or 128+signal if the child was killed. */
 static int
 xsh_run_external (const char *command_name, const char *program,
-		  char *const argv[])
+		  char *const argv[], int close_extra_fds)
 {
   pid_t pid, result_pid;
-  int status, e;
+  int status, e, fd;
   sigset_t chld_mask, old_mask;
   int mask_blocked;
 
@@ -235,6 +239,12 @@ xsh_run_external (const char *command_name, const char *program,
       (void)signal (SIGINT, SIG_DFL);
       (void)signal (SIGQUIT, SIG_DFL);
       (void)signal (SIGCHLD, SIG_DFL);
+
+      if (close_extra_fds)
+	{
+	  for (fd = 3; fd <= 1023; fd++)
+	    (void)close (fd);
+	}
 
       execvp (program, argv);
 
@@ -394,7 +404,11 @@ static const char xsh_isolated_setup[] =
   "mount --bind \"$selfexe\" \"$root/xsh\"\n"
   "mount -o remount,ro,bind \"$root/xsh\" 2>/dev/null || true\n"
   "mount -t tmpfs -o mode=1777 tmpfs \"$root/tmp\" 2>/dev/null || true\n"
-  "HOME=/home/user XSH_ISOLATED=1 exec chroot \"$root\" /bin/sh -c 'cd /home/user || exit 1; if [ -n \"$1\" ]; then exec /xsh -c \"$1\"; else exec /xsh; fi' sh \"$cmd\"\n";
+  "HOME=/home/user XSH_ISOLATED=1 exec chroot \"$root\" /bin/sh -c '\n"
+  "cd /home/user || exit 1\n"
+  "if [ -n \"$1\" ]; then set -- /xsh -c \"$1\"; else set -- /xsh; fi\n"
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n"
+  "' sh \"$cmd\"\n";
 
 /* Setup script for `isolated -o': the whole outside filesystem stays
    visible, but it is remounted read-only; only the sandbox directory
@@ -414,7 +428,8 @@ static const char xsh_isolated_open_setup[] =
   "mount -o remount,rw,bind \"$sandbox\"\n"
   "cd \"$origcwd\"\n"
   "export XSH_ISOLATED=1 XSH_ISOLATED_OPEN=1\n"
-  "if [ -n \"$cmd\" ]; then exec \"$selfexe\" -c \"$cmd\"; else exec \"$selfexe\"; fi\n";
+  "if [ -n \"$cmd\" ]; then set -- \"$selfexe\" -c \"$cmd\"; else set -- \"$selfexe\"; fi\n"
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n";
 
 int
 helpx_builtin (WORD_LIST *list)
@@ -834,7 +849,7 @@ pyx_builtin (WORD_LIST *list)
   argv[2] = code;
   argv[3] = (char *)NULL;
 
-  result = xsh_run_external ("pyx", "python3", argv);
+  result = xsh_run_external ("pyx", "python3", argv, 0);
   xfree (code);
 
   return (result);
@@ -849,7 +864,7 @@ xsd_builtin (WORD_LIST *list)
   argv = make_builtin_argv (list, &argc);
   argv[0] = (char *)"sudo";
 
-  result = xsh_run_external ("xsd", "sudo", argv);
+  result = xsh_run_external ("xsd", "sudo", argv, 0);
 
   /* make_builtin_argv with alloc=0: only the array itself is ours to free. */
   xfree (argv);
@@ -895,6 +910,112 @@ xsh_read_line (void)
   return (buf);
 }
 
+
+/* Reject isolated invocations whose standard streams are regular files
+   opened by the calling (unsandboxed) shell: such descriptors refer to
+   host files and would bypass the mount namespace/chroot entirely (for
+   reading via stdin and for writing via stdout/stderr).  When entering
+   the -s/-so mini-shell, stdin may legitimately be a script file feeding
+   the mini-shell, so allow a regular stdin in that case only. */
+static int
+xsh_stdio_ok_for_isolated (int allow_stdin_regular)
+{
+  int fd;
+
+  for (fd = 0; fd < 3; fd++)
+    {
+      struct stat st;
+
+      if (fd == 0 && allow_stdin_regular)
+	continue;
+      if (fstat (fd, &st) == 0 && S_ISREG (st.st_mode))
+	{
+	  builtin_error (_("standard stream %d is redirected to a regular file outside the sandbox; redirect inside the command instead"), fd);
+	  return (0);
+	}
+    }
+  return (1);
+}
+
+/* Return an xmalloc'd path to ~/.config/xsh/sandbox, creating it (0700)
+   if necessary, or NULL (with an error printed) on failure. */
+static char *
+xsh_sandbox_dir (void)
+{
+  char *home, *sandbox;
+  struct passwd *pw;
+  size_t homelen;
+
+  home = get_string_value ("HOME");
+  if (home == 0 || *home == '\0')
+    {
+      pw = getpwuid (getuid ());
+      home = (pw && pw->pw_dir) ? pw->pw_dir : (char *)".";
+    }
+
+  homelen = strlen (home);
+  sandbox = (char *)xmalloc (homelen + 32);
+  strcpy (sandbox, home);
+  strcat (sandbox, "/.config/xsh/sandbox");
+
+  if (xsh_mkdir_p (sandbox) != 0)
+    {
+      builtin_error ("%s: %s", sandbox, strerror (errno));
+      xfree (sandbox);
+      return ((char *)NULL);
+    }
+  (void)chmod (sandbox, 0700);
+  return (sandbox);
+}
+
+/* Run CODE (a single command line) inside the sandbox without ever
+   parsing it in the calling shell.  Used by the -s/-so mini-shells so
+   that redirections/pipes in a typed line apply inside the sandbox,
+   not to host files/descriptors of the wrapper shell. */
+static int
+xsh_isolated_run_code (const char *code, int open_flag)
+{
+  char *argv[14];
+  char *sandbox, *selfexe, *command, *origcwd;
+  char cwdbuf[4096];
+  int result;
+
+  sandbox = xsh_sandbox_dir ();
+  if (sandbox == 0)
+    return (EXECUTION_FAILURE);
+
+  selfexe = xsh_self_exe ();
+
+  if (getcwd (cwdbuf, sizeof (cwdbuf)) == 0)
+    strcpy (cwdbuf, ".");
+  origcwd = savestring (cwdbuf);
+  command = savestring (code);
+
+  argv[0] = (char *)"unshare";
+  argv[1] = (char *)"--user";
+  argv[2] = (char *)"--map-root-user";
+  argv[3] = (char *)"--mount";
+  argv[4] = (char *)"--fork";
+  argv[5] = (char *)"/bin/sh";
+  argv[6] = (char *)"-c";
+  argv[7] = (char *) (open_flag ? xsh_isolated_open_setup : xsh_isolated_setup);
+  argv[8] = (char *)"sh";
+  argv[9] = sandbox;
+  argv[10] = selfexe;
+  argv[11] = command;
+  argv[12] = origcwd;
+  argv[13] = (char *)NULL;
+
+  result = xsh_run_external ("isolated", "unshare", argv, 1);
+
+  xfree (command);
+  xfree (origcwd);
+  xfree (selfexe);
+  xfree (sandbox);
+
+  return (result);
+}
+
 /* Mini-shell used by `isolated -s' and `isolated -so': prompt with an
    xsh$:isolated (or xsh$:isolatedo) suffix and execute every line as if
    it were prefixed with `isolated ' (or `isolated -o ').  Returns the
@@ -902,7 +1023,6 @@ xsh_read_line (void)
 static int
 xsh_isolated_shell (int open_flag)
 {
-  const char *prefix = open_flag ? "isolated -o " : "isolated ";
   const char *suffix = open_flag ? "isolatedo" : "isolated";
   int last_status = EXECUTION_SUCCESS;
 
@@ -910,8 +1030,7 @@ xsh_isolated_shell (int open_flag)
     {
       const char *cwd = get_string_value ("PWD");
       const char *home = get_string_value ("HOME");
-      char *line, *command, *p;
-      size_t prefix_len;
+      char *line, *p;
 
       if (cwd == 0 || *cwd == '\0')
 	cwd = ".";
@@ -951,15 +1070,11 @@ xsh_isolated_shell (int open_flag)
 	  break;
 	}
 
-      prefix_len = strlen (prefix);
-      command = (char *)xmalloc (prefix_len + strlen (p) + 1);
-      strcpy (command, prefix);
-      strcpy (command + prefix_len, p);
+      /* Execute the line inside the sandbox only: never parse it in
+	 this unsandboxed parent shell, or redirections/pipes would be
+	 applied to host files/descriptors by the wrapper. */
+      last_status = xsh_isolated_run_code (p, open_flag);
       xfree (line);
-
-      /* evalstring()/parse_and_execute() takes ownership of COMMAND. */
-      evalstring (command, "isolated", SEVAL_NOHIST|SEVAL_NOOPTIMIZE);
-      last_status = last_command_exit_value;
     }
 
   return (last_status);
@@ -969,11 +1084,9 @@ int
 isolated_builtin (WORD_LIST *list)
 {
   char *argv[14];
-  char *home, *sandbox, *selfexe, *command, *origcwd;
+  char *sandbox, *selfexe, *command, *origcwd;
   char cwdbuf[4096];
-  struct passwd *pw;
   int open_flag, shell_flag, result;
-  size_t homelen;
 
   if (list && list->next == 0 && STREQ (list->word->word, "--help"))
     {
@@ -1021,25 +1134,12 @@ isolated_builtin (WORD_LIST *list)
       return (EX_USAGE);
     }
 
-  home = get_string_value ("HOME");
-  if (home == 0 || *home == '\0')
-    {
-      pw = getpwuid (getuid ());
-      home = (pw && pw->pw_dir) ? pw->pw_dir : (char *)".";
-    }
+  if (!xsh_stdio_ok_for_isolated (shell_flag))
+    return (EXECUTION_FAILURE);
 
-  homelen = strlen (home);
-  sandbox = (char *)xmalloc (homelen + 32);
-  strcpy (sandbox, home);
-  strcat (sandbox, "/.config/xsh/sandbox");
-
-  if (xsh_mkdir_p (sandbox) != 0)
-    {
-      builtin_error ("%s: %s", sandbox, strerror (errno));
-      xfree (sandbox);
-      return (EXECUTION_FAILURE);
-    }
-  (void)chmod (sandbox, 0700);
+  sandbox = xsh_sandbox_dir ();
+  if (sandbox == 0)
+    return (EXECUTION_FAILURE);
 
   if (shell_flag)
     {
@@ -1078,7 +1178,7 @@ isolated_builtin (WORD_LIST *list)
   argv[12] = origcwd;
   argv[13] = (char *)NULL;
 
-  result = xsh_run_external ("isolated", "unshare", argv);
+  result = xsh_run_external ("isolated", "unshare", argv, 1);
 
   xfree (command);
   xfree (origcwd);
