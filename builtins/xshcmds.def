@@ -91,18 +91,17 @@ Run a command in a sandbox.
 
 Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
 -o, COMMAND runs in an isolated mount namespace and chroot where only the
-sandbox (plus read-only system directories and a generated minimal /etc)
+sandbox (plus a full fake system root: system directories overlaid so
+writes go to a private per-run upper layer, a generated minimal /etc,
+and skeleton /tmp, /var, /run, /sys, /root and other standard folders)
 is visible; the host /etc/passwd and other host configuration files are
-not exposed.  With -o, COMMAND
+not exposed, and writes to system paths land in the sandbox copy, never
+on the real files.  With -o, COMMAND
 may view the outside filesystem, but everything outside the sandbox is
 mounted read-only.  With no COMMAND, an interactive xsh is started in the
 selected mode.  Standard streams redirected to regular files are
-rejected, extra inherited file descriptors are closed, capabilities are
-dropped, and a Landlock ruleset is applied before the inner command
-runs: in closed mode only the sandbox, /tmp, read/execute system paths,
-and /dev devices are accessible; in open mode the outside filesystem is
-readable/executable but writable only inside the sandbox (plus /dev).
-With -s, a mini-shell is
+rejected, extra inherited file descriptors are closed, and capabilities
+are dropped before the inner command runs.  With -s, a mini-shell is
 started where every line is
 executed as if prefixed with `isolated'; with -so every line is prefixed
 with `isolated -o' instead.  The mini-shell prompt ends in
@@ -113,25 +112,6 @@ the calling shell.
 Exit Status:
 Returns the exit status of COMMAND, or non-zero if the sandbox cannot be
 created.
-$END
-
-$BUILTIN __xsh_landlock_apply
-$FUNCTION xsh_landlock_apply_builtin
-$SHORT_DOC __xsh_landlock_apply closed|open [sandbox]
-Internal helper for isolated: apply Landlock restrictions to this process.
-
-With `closed', readable/executable system paths, the sandbox at
-/home/user, /tmp, and device access under /dev are allowed.  With `open',
-the filesystem is readable/executable, but writing is allowed only under
-the sandbox directory given as the second argument (plus /dev devices).
-All other filesystem accesses handled by Landlock are denied by default.
-This command is intended to be run by the isolated setup scripts just
-before they exec the inner command; it is not part of the normal xsh
-command set.
-
-Exit Status:
-Returns 0 on success; non-zero if Landlock is unavailable or cannot be
-applied (the caller should then refuse to run the inner command).
 $END
 
 #include <config.h>
@@ -153,21 +133,6 @@ $END
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
-
-#if defined (__linux__)
-# if defined (__has_include)
-#  if __has_include (<linux/landlock.h>)
-#   define XSH_HAVE_LANDLOCK_H 1
-#   include <linux/landlock.h>
-#  endif
-# else
-#  define XSH_HAVE_LANDLOCK_H 1
-#  include <linux/landlock.h>
-# endif
-# include <fcntl.h>
-# include <sys/prctl.h>
-# include <sys/syscall.h>
-#endif
 
 #if defined (HAVE_PWD_H)
 #  include <pwd.h>
@@ -419,11 +384,20 @@ xsh_self_exe (void)
 
 /* Setup script run by unshare(1) for a normal (closed) isolated command.
    Arguments: $1 = host sandbox directory, $2 = host xsh binary, $3 = command.
-   Only the sandbox (bind-mounted at /home/user) is writable; the system
-   directories are bind-mounted read-only and the host root is not reachable
-   after the chroot, so the command cannot leave the sandbox.  /etc is
-   generated inside the temporary root rather than bind-mounted from the
-   host, so account databases such as the host /etc/passwd stay outside. */
+   The chroot root is a full fake system tree assembled per invocation:
+   the sandbox is bind-mounted at /home/user (writable and persistent),
+   /etc is generated inside the root (so the host /etc/passwd stays
+   outside), /tmp is a fresh tmpfs, and the standard skeleton folders
+   (/var, /run, /sys, /root, /opt, ...) are private directories in the
+   root.  The program directories (/usr, /lib, /lib64, /bin, /sbin) are
+   overlayfs mounts whose lower layer is the host directory and whose
+   upper/work layers live on a private tmpfs in the mount namespace:
+   commands read the real system binaries but every write, creation or
+   deletion lands in the per-run upper layer, never on the host files
+   (falling back to read-only bind mounts if overlayfs is unavailable).
+   Symlinked system dirs (e.g. /bin -> usr/bin) are recreated as symlinks
+   so they share the single /usr overlay.  After chroot the host root is
+   unreachable, so the command cannot leave this fake tree. */
 static const char xsh_isolated_setup[] =
   "PATH=/usr/sbin:/usr/bin:/bin:/sbin\n"
   "export PATH\n"
@@ -433,12 +407,25 @@ static const char xsh_isolated_setup[] =
   "cmd=$3\n"
   "mount --make-rprivate /\n"
   "root=$(mktemp -d)\n"
-  "mkdir -p \"$root/usr\" \"$root/lib\" \"$root/lib64\" \"$root/bin\" \"$root/sbin\" \"$root/etc\" \"$root/dev\" \"$root/proc\" \"$root/tmp\" \"$root/home/user\"\n"
+  "state=$(mktemp -d)\n"
+  "mount -t tmpfs -o mode=0700 tmpfs \"$state\" 2>/dev/null || true\n"
+  "mkdir -p \"$root/etc\" \"$root/dev\" \"$root/proc\" \"$root/sys\" \"$root/run/user/0\" \"$root/var/tmp\" \"$root/var/log\" \"$root/var/cache\" \"$root/var/lib\" \"$root/root\" \"$root/opt\" \"$root/srv\" \"$root/mnt\" \"$root/media\" \"$root/tmp\" \"$root/home/user\"\n"
+  "chmod 1777 \"$root/var/tmp\" 2>/dev/null || true\n"
+  "chmod 0700 \"$root/run/user/0\" \"$root/root\" 2>/dev/null || true\n"
+  "ln -sfn /run \"$root/var/run\" 2>/dev/null || true\n"
   ": > \"$root/xsh\"\n"
   "for d in usr lib lib64 bin sbin; do\n"
-  "  if [ -e \"/$d\" ]; then\n"
-  "    mount --rbind \"/$d\" \"$root/$d\" 2>/dev/null || mount --bind \"/$d\" \"$root/$d\" 2>/dev/null || true\n"
-  "    mount -o remount,ro,bind \"$root/$d\" 2>/dev/null || true\n"
+  "  if [ -L \"/$d\" ]; then\n"
+  "    ln -s \"$(readlink \"/$d\")\" \"$root/$d\" 2>/dev/null || mkdir -p \"$root/$d\"\n"
+  "  elif [ -d \"/$d\" ]; then\n"
+  "    mkdir -p \"$state/upper-$d\" \"$state/work-$d\" \"$root/$d\"\n"
+  "    find \"/$d\" -type d -maxdepth 4 2>/dev/null | while IFS= read -r dir; do mkdir -p \"$state/upper-$d${dir#/$d}\" 2>/dev/null || true; done\n"
+  "    if ! mount -t overlay overlay -o \"lowerdir=/$d,upperdir=$state/upper-$d,workdir=$state/work-$d\" \"$root/$d\" 2>/dev/null; then\n"
+  "      mount --rbind \"/$d\" \"$root/$d\" 2>/dev/null || mount --bind \"/$d\" \"$root/$d\" 2>/dev/null || true\n"
+  "      mount -o remount,ro,bind \"$root/$d\" 2>/dev/null || true\n"
+  "    fi\n"
+  "  else\n"
+  "    mkdir -p \"$root/$d\"\n"
   "  fi\n"
   "done\n"
   "home_prefix=${sandbox%/.config/xsh/sandbox}\n"
@@ -461,10 +448,10 @@ static const char xsh_isolated_setup[] =
   "mount --bind \"$selfexe\" \"$root/xsh\"\n"
   "mount -o remount,ro,bind \"$root/xsh\" 2>/dev/null || true\n"
   "mount -t tmpfs -o mode=1777 tmpfs \"$root/tmp\" 2>/dev/null || true\n"
-  "HOME=/home/user XSH_ISOLATED=1 XSH_LANDLOCK_WRAPPER='__xsh_landlock_apply closed && exec \"$@\"' exec chroot \"$root\" /bin/sh -c '\n"
+  "HOME=/home/user XSH_ISOLATED=1 TMPDIR=/tmp XDG_RUNTIME_DIR=/run/user/0 exec chroot \"$root\" /bin/sh -c '\n"
   "cd /home/user || exit 1\n"
   "if [ -n \"$1\" ]; then set -- /xsh -c \"$1\"; else set -- /xsh; fi\n"
-  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs /xsh -c \"$XSH_LANDLOCK_WRAPPER\" sh \"$@\"; else exec /xsh -c \"$XSH_LANDLOCK_WRAPPER\" sh \"$@\"; fi\n"
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n"
   "' sh \"$cmd\"\n";
 
 /* Setup script for `isolated -o': the whole outside filesystem stays
@@ -486,7 +473,7 @@ static const char xsh_isolated_open_setup[] =
   "cd \"$origcwd\"\n"
   "export XSH_ISOLATED=1 XSH_ISOLATED_OPEN=1\n"
   "if [ -n \"$cmd\" ]; then set -- \"$selfexe\" -c \"$cmd\"; else set -- \"$selfexe\"; fi\n"
-  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$selfexe\" -c '__xsh_landlock_apply open \"$1\" && shift && exec \"$@\"' sh \"$sandbox\" \"$@\"; else exec \"$selfexe\" -c '__xsh_landlock_apply open \"$1\" && shift && exec \"$@\"' sh \"$sandbox\" \"$@\"; fi\n";
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n";
 
 int
 helpx_builtin (WORD_LIST *list)
@@ -1025,348 +1012,6 @@ xsh_sandbox_dir (void)
   return (sandbox);
 }
 
-
-#if defined (__linux__)
-
-/* Fallbacks for builds without <linux/landlock.h> (Landlock ABI 2 values)
-   and for syscall numbers on common architectures. */
-# ifndef LANDLOCK_CREATE_RULESET_VERSION
-#  define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
-# endif
-# ifndef LANDLOCK_RULE_PATH_BENEATH
-#  define LANDLOCK_RULE_PATH_BENEATH 1
-# endif
-# ifndef LANDLOCK_ACCESS_FS_EXECUTE
-#  define LANDLOCK_ACCESS_FS_EXECUTE (1ULL << 0)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_WRITE_FILE
-#  define LANDLOCK_ACCESS_FS_WRITE_FILE (1ULL << 1)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_READ_FILE
-#  define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_READ_DIR
-#  define LANDLOCK_ACCESS_FS_READ_DIR (1ULL << 3)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_REMOVE_DIR
-#  define LANDLOCK_ACCESS_FS_REMOVE_DIR (1ULL << 4)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_REMOVE_FILE
-#  define LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_CHAR
-#  define LANDLOCK_ACCESS_FS_MAKE_CHAR (1ULL << 6)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_DIR
-#  define LANDLOCK_ACCESS_FS_MAKE_DIR (1ULL << 7)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_REG
-#  define LANDLOCK_ACCESS_FS_MAKE_REG (1ULL << 8)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_SOCK
-#  define LANDLOCK_ACCESS_FS_MAKE_SOCK (1ULL << 9)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_FIFO
-#  define LANDLOCK_ACCESS_FS_MAKE_FIFO (1ULL << 10)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_BLOCK
-#  define LANDLOCK_ACCESS_FS_MAKE_BLOCK (1ULL << 11)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_MAKE_SYM
-#  define LANDLOCK_ACCESS_FS_MAKE_SYM (1ULL << 12)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_REFER
-#  define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_TRUNCATE
-#  define LANDLOCK_ACCESS_FS_TRUNCATE (1ULL << 14)
-# endif
-# ifndef LANDLOCK_ACCESS_FS_IOCTL_DEV
-#  define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 15)
-# endif
-# if !defined (SYS_landlock_create_ruleset)
-#  define SYS_landlock_create_ruleset 444
-# endif
-# if !defined (SYS_landlock_add_rule)
-#  define SYS_landlock_add_rule 445
-# endif
-# if !defined (SYS_landlock_restrict_self)
-#  define SYS_landlock_restrict_self 446
-# endif
-# ifndef O_PATH
-#  define O_PATH 010000000
-# endif
-# ifndef O_CLOEXEC
-#  define O_CLOEXEC 02000000
-# endif
-# ifndef PR_SET_NO_NEW_PRIVS
-#  define PR_SET_NO_NEW_PRIVS 38
-# endif
-
-# if !defined (XSH_HAVE_LANDLOCK_H)
-struct xsh_landlock_ruleset_attr
-{
-  unsigned long long handled_access_fs;
-};
-
-struct xsh_landlock_path_beneath_attr
-{
-  unsigned long long allowed_access;
-  int parent_fd;
-} __attribute__ ((packed));
-
-typedef struct xsh_landlock_ruleset_attr xsh_landlock_ruleset_attr_t;
-typedef struct xsh_landlock_path_beneath_attr xsh_landlock_path_beneath_attr_t;
-# else
-typedef struct landlock_ruleset_attr xsh_landlock_ruleset_attr_t;
-typedef struct landlock_path_beneath_attr xsh_landlock_path_beneath_attr_t;
-# endif
-
-static unsigned long long
-xsh_landlock_read_mask (void)
-{
-  return (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
-}
-
-/* LANDLOCK_ACCESS_FS_TRUNCATE exists since ABI 3.  Including a right
-   that the running kernel does not know yet makes
-   landlock_create_ruleset fail with EINVAL, so the gate must be exact:
-   REFER needs ABI >= 2, TRUNCATE needs ABI >= 3, IOCTL_DEV needs
-   ABI >= 5. */
-static unsigned long long
-xsh_landlock_truncate_mask (int abi)
-{
-  unsigned long long mask = 0;
-
-  if (abi >= 3)
-    mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
-  return (mask);
-}
-
-static unsigned long long
-xsh_landlock_ioctl_mask (int abi)
-{
-  unsigned long long mask = 0;
-
-  if (abi >= 5)
-    mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
-  return (mask);
-}
-
-/* Everything the sandbox itself may do: read, write, execute, create,
-   remove, rename/link within the writable hierarchy. */
-static unsigned long long
-xsh_landlock_write_mask (int abi)
-{
-  unsigned long long mask;
-
-  mask = LANDLOCK_ACCESS_FS_WRITE_FILE |
-         LANDLOCK_ACCESS_FS_REMOVE_DIR |
-         LANDLOCK_ACCESS_FS_REMOVE_FILE;
-
-  /* The MAKE_* rights exist since ABI 1; REFER was added in ABI 2. */
-  mask |= LANDLOCK_ACCESS_FS_MAKE_CHAR |
-          LANDLOCK_ACCESS_FS_MAKE_DIR |
-          LANDLOCK_ACCESS_FS_MAKE_REG |
-          LANDLOCK_ACCESS_FS_MAKE_SOCK |
-          LANDLOCK_ACCESS_FS_MAKE_FIFO |
-          LANDLOCK_ACCESS_FS_MAKE_BLOCK |
-          LANDLOCK_ACCESS_FS_MAKE_SYM;
-  if (abi >= 2)
-    mask |= LANDLOCK_ACCESS_FS_REFER;
-
-  mask |= xsh_landlock_truncate_mask (abi);
-  mask |= xsh_landlock_ioctl_mask (abi);
-  return (mask);
-}
-
-static unsigned long long
-xsh_landlock_full_mask (int abi)
-{
-  return (xsh_landlock_read_mask () |
-          LANDLOCK_ACCESS_FS_EXECUTE |
-          xsh_landlock_write_mask (abi));
-}
-
-static unsigned long long
-xsh_landlock_dev_mask (int abi)
-{
-  return (xsh_landlock_read_mask () |
-          LANDLOCK_ACCESS_FS_EXECUTE |
-          LANDLOCK_ACCESS_FS_WRITE_FILE |
-          xsh_landlock_truncate_mask (abi) |
-          xsh_landlock_ioctl_mask (abi));
-}
-
-/* Canonical filesystem-right bits supported by each Landlock ABI:
-   bits 0-12 since ABI 1, REFER (bit 13) since ABI 2, TRUNCATE (bit 14)
-   since ABI 3, IOCTL_DEV (bit 15) since ABI 5.  Intersecting every mask
-   with this table makes the ruleset immune to build headers that are
-   newer than the running kernel: an unsupported bit in
-   handled_access_fs would make landlock_create_ruleset fail EINVAL. */
-static unsigned long long
-xsh_landlock_supported_mask (int abi)
-{
-  unsigned long long mask = (1ULL << 13) - 1;   /* bits 0..12: ABI 1 */
-
-  if (abi >= 2)
-    mask |= (1ULL << 13);   /* REFER */
-  if (abi >= 3)
-    mask |= (1ULL << 14);   /* TRUNCATE */
-  if (abi >= 5)
-    mask |= (1ULL << 15);   /* IOCTL_DEV */
-  return (mask);
-}
-
-static int
-xsh_landlock_add_path (int ruleset_fd, const char *path,
-                       unsigned long long mask, int required)
-{
-  xsh_landlock_path_beneath_attr_t attr;
-  int path_fd;
-
-  if (mask == 0)
-    return (0);
-
-  path_fd = open (path, O_PATH | O_CLOEXEC);
-  if (path_fd < 0)
-    {
-      if (!required && errno == ENOENT)
-        return (0);
-      builtin_error (_("Landlock: cannot open %s: %s"), path, strerror (errno));
-      return (-1);
-    }
-
-  attr.allowed_access = mask;
-  attr.parent_fd = path_fd;
-  if (syscall (SYS_landlock_add_rule, ruleset_fd,
-               LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0)
-    {
-      int e = errno;
-      (void)close (path_fd);
-      builtin_error (_("Landlock: cannot allow %s: %s"), path, strerror (e));
-      return (-1);
-    }
-
-  (void)close (path_fd);
-  return (0);
-}
-
-#endif /* __linux__ */
-
-/* Apply a deny-by-default Landlock ruleset to the current process.
-   Closed mode (after chroot): read/execute everywhere in the assembled
-   root, full access to the sandbox (/home/user) and /tmp, device access
-   under /dev.  Open mode: read/execute on /, full access only under the
-   host sandbox path, device access under /dev.  Returns EXECUTION_SUCCESS
-   or EXECUTION_FAILURE (callers must refuse to run the command then). */
-static int
-xsh_landlock_apply (int open_mode, const char *sandbox)
-{
-#if defined (__linux__) && defined (SYS_landlock_create_ruleset) && \
-    defined (SYS_landlock_add_rule) && defined (SYS_landlock_restrict_self)
-  xsh_landlock_ruleset_attr_t attr;
-  unsigned long long read_exec_mask, full_mask, dev_mask, supported_mask;
-  int abi, ruleset_fd;
-
-  abi = (int)syscall (SYS_landlock_create_ruleset, (void *)0, 0,
-                      LANDLOCK_CREATE_RULESET_VERSION);
-  if (abi < 0)
-    {
-      builtin_error (_("Landlock: unavailable on this kernel: %s"),
-                     strerror (errno));
-      return (EXECUTION_FAILURE);
-    }
-
-  supported_mask = xsh_landlock_supported_mask (abi);
-  read_exec_mask = (xsh_landlock_read_mask () |
-                    LANDLOCK_ACCESS_FS_EXECUTE) & supported_mask;
-  full_mask = xsh_landlock_full_mask (abi) & supported_mask;
-  dev_mask = xsh_landlock_dev_mask (abi) & supported_mask;
-
-  attr.handled_access_fs = read_exec_mask | full_mask | dev_mask;
-  ruleset_fd = (int)syscall (SYS_landlock_create_ruleset, &attr,
-                             sizeof (attr), 0);
-  if (ruleset_fd < 0)
-    {
-      builtin_error (_("Landlock: cannot create ruleset: %s"),
-                     strerror (errno));
-      return (EXECUTION_FAILURE);
-    }
-
-  if (xsh_landlock_add_path (ruleset_fd, "/", read_exec_mask, 1) != 0)
-    goto fail;
-  if (xsh_landlock_add_path (ruleset_fd, sandbox, full_mask, 1) != 0)
-    goto fail;
-  if (!open_mode)
-    {
-      if (xsh_landlock_add_path (ruleset_fd, "/tmp", full_mask, 1) != 0)
-        goto fail;
-      if (xsh_landlock_add_path (ruleset_fd, "/proc", read_exec_mask, 0) != 0)
-        goto fail;
-    }
-  if (xsh_landlock_add_path (ruleset_fd, "/dev", dev_mask, 1) != 0)
-    goto fail;
-
-  if (prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
-    {
-      builtin_error (_("Landlock: cannot set no_new_privs: %s"),
-                     strerror (errno));
-      goto fail;
-    }
-
-  if (syscall (SYS_landlock_restrict_self, ruleset_fd, 0) != 0)
-    {
-      builtin_error (_("Landlock: cannot restrict process: %s"),
-                     strerror (errno));
-      goto fail;
-    }
-
-  (void)close (ruleset_fd);
-  return (EXECUTION_SUCCESS);
-
-fail:
-  (void)close (ruleset_fd);
-  return (EXECUTION_FAILURE);
-#else
-  (void)open_mode;
-  (void)sandbox;
-  builtin_error (_("Landlock: unavailable on this system"));
-  return (EXECUTION_FAILURE);
-#endif
-}
-
-int
-xsh_landlock_apply_builtin (WORD_LIST *list)
-{
-  const char *sandbox;
-  int open_mode;
-
-  if (list == 0 || list->word == 0)
-    {
-      builtin_usage ();
-      return (EX_USAGE);
-    }
-
-  if (STREQ (list->word->word, "closed") && list->next == 0)
-    {
-      open_mode = 0;
-      sandbox = "/home/user";
-    }
-  else if (STREQ (list->word->word, "open") && list->next != 0 &&
-           list->next->next == 0)
-    {
-      open_mode = 1;
-      sandbox = list->next->word->word;
-    }
-  else
-    {
-      builtin_usage ();
-      return (EX_USAGE);
-    }
-
-  return (xsh_landlock_apply (open_mode, sandbox));
-}
 
 /* Run CODE (a single command line) inside the sandbox without ever
    parsing it in the calling shell.  Used by the -s/-so mini-shells so

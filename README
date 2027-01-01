@@ -79,25 +79,26 @@ isolated [-o] [command ...]
     (created with mode 0700 if necessary).  The command is started with
     `unshare --user --map-root-user --mount`, then a small setup script
     prepares the mount namespace before an inner xsh executes the command.
-    If `unshare`/user namespaces or Landlock are unavailable, the command
-    is not run.  Before the inner command executes, a deny-by-default
-    Landlock ruleset is applied to the sandboxed process: in closed mode
-    it may read/execute the assembled system root, write only in the
-    sandbox and `/tmp`, and use `/dev` devices; in open mode it may
-    read/execute the host filesystem but write only inside the sandbox
-    (plus `/dev`).  Everything not declared is denied by the kernel.
+    If `unshare`/user namespaces are unavailable, the command is not run.
 
-    Without `-o` the sandbox is closed: a minimal root is assembled with
-    read-only bind mounts of the system directories (`/usr`, `/lib`,
-    `/lib64`, `/bin`, `/sbin`, `/dev`), a generated minimal `/etc`
-    (synthetic `passwd`, `group`, `hosts`, and `nsswitch.conf`, plus only
-    narrow system data such as alternatives and CA certificates), a fresh
-    tmpfs `/tmp`, and the sandbox bind-mounted at `/home/user`; the process
-    is then chrooted
-    there.  Inside, your home/working directory is the sandbox, the host
-    filesystem is unreachable, and writes are only possible inside the
-    sandbox (and the private `/tmp`).  For example, `isolated ls` lists
-    the sandbox, while `isolated cd Scaricati` cannot leave it.
+    Without `-o` the sandbox is closed: a full fake system root is
+    assembled per invocation and then chrooted into.  The sandbox is
+    bind-mounted at `/home/user`; `/etc` is generated (synthetic
+    `passwd`, `group`, `hosts`, and `nsswitch.conf`, plus only narrow
+    system data such as alternatives and CA certificates); `/tmp` is a
+    fresh tmpfs; the standard skeleton folders (`/var`, `/run`, `/sys`,
+    `/root`, `/opt`, `/srv`, `/mnt`, `/media`) are private directories
+    in the root; and the program directories (`/usr`, `/lib`, `/lib64`,
+    `/bin`, `/sbin`) are overlayfs mounts over the host directories
+    (symlinked dirs such as `/bin -> usr/bin` are recreated as symlinks
+    sharing the `/usr` overlay), with read-only bind mounts as fallback.
+    Commands therefore see believable system paths and run the real
+    binaries, but writes, creations and deletions under system paths
+    land in a private per-run upper layer (or the fake skeleton
+    folders), never on the real host files.  Inside, your home/working
+    directory is the sandbox and the host filesystem is unreachable.
+    For example, `isolated ls` lists the sandbox, while
+    `isolated cd Scaricati` cannot leave it.
 
     With `-o` ("open") there is no chroot: the outside filesystem remains
     visible and the starting directory is the directory you invoked the
@@ -110,10 +111,7 @@ isolated [-o] [command ...]
     file descriptors, and drops capabilities (`setpriv` when available,
     including `--no-new-privs`) before running the inner command, so
     sandboxed code cannot remount the outside filesystem read-write or
-    regain privileges.  Landlock then adds a deny-by-default layer on
-    top of the mount namespace/chroot: the kernel itself refuses any
-    filesystem access that was not explicitly declared for the sandbox
-    process (already-open standard descriptors are unaffected).  Mini-shell (`-s`/`-so`) lines are executed inside
+    regain privileges.  Mini-shell (`-s`/`-so`) lines are executed inside
     the sandbox rather than parsed by the calling shell, so their
     redirections apply inside the sandbox.
 
