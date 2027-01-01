@@ -97,8 +97,12 @@ not exposed.  With -o, COMMAND
 may view the outside filesystem, but everything outside the sandbox is
 mounted read-only.  With no COMMAND, an interactive xsh is started in the
 selected mode.  Standard streams redirected to regular files are
-rejected, extra inherited file descriptors are closed, and capabilities
-are dropped before the inner command runs.  With -s, a mini-shell is
+rejected, extra inherited file descriptors are closed, capabilities are
+dropped, and a Landlock ruleset is applied before the inner command
+runs: in closed mode only the sandbox, /tmp, read/execute system paths,
+and /dev devices are accessible; in open mode the outside filesystem is
+readable/executable but writable only inside the sandbox (plus /dev).
+With -s, a mini-shell is
 started where every line is
 executed as if prefixed with `isolated'; with -so every line is prefixed
 with `isolated -o' instead.  The mini-shell prompt ends in
@@ -109,6 +113,25 @@ the calling shell.
 Exit Status:
 Returns the exit status of COMMAND, or non-zero if the sandbox cannot be
 created.
+$END
+
+$BUILTIN __xsh_landlock_apply
+$FUNCTION xsh_landlock_apply_builtin
+$SHORT_DOC __xsh_landlock_apply closed|open [sandbox]
+Internal helper for isolated: apply Landlock restrictions to this process.
+
+With `closed', readable/executable system paths, the sandbox at
+/home/user, /tmp, and device access under /dev are allowed.  With `open',
+the filesystem is readable/executable, but writing is allowed only under
+the sandbox directory given as the second argument (plus /dev devices).
+All other filesystem accesses handled by Landlock are denied by default.
+This command is intended to be run by the isolated setup scripts just
+before they exec the inner command; it is not part of the normal xsh
+command set.
+
+Exit Status:
+Returns 0 on success; non-zero if Landlock is unavailable or cannot be
+applied (the caller should then refuse to run the inner command).
 $END
 
 #include <config.h>
@@ -130,6 +153,21 @@ $END
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+
+#if defined (__linux__)
+# if defined (__has_include)
+#  if __has_include (<linux/landlock.h>)
+#   define XSH_HAVE_LANDLOCK_H 1
+#   include <linux/landlock.h>
+#  endif
+# else
+#  define XSH_HAVE_LANDLOCK_H 1
+#  include <linux/landlock.h>
+# endif
+# include <fcntl.h>
+# include <sys/prctl.h>
+# include <sys/syscall.h>
+#endif
 
 #if defined (HAVE_PWD_H)
 #  include <pwd.h>
@@ -423,10 +461,10 @@ static const char xsh_isolated_setup[] =
   "mount --bind \"$selfexe\" \"$root/xsh\"\n"
   "mount -o remount,ro,bind \"$root/xsh\" 2>/dev/null || true\n"
   "mount -t tmpfs -o mode=1777 tmpfs \"$root/tmp\" 2>/dev/null || true\n"
-  "HOME=/home/user XSH_ISOLATED=1 exec chroot \"$root\" /bin/sh -c '\n"
+  "HOME=/home/user XSH_ISOLATED=1 XSH_LANDLOCK_WRAPPER='__xsh_landlock_apply closed && exec \"$@\"' exec chroot \"$root\" /bin/sh -c '\n"
   "cd /home/user || exit 1\n"
   "if [ -n \"$1\" ]; then set -- /xsh -c \"$1\"; else set -- /xsh; fi\n"
-  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n"
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs /xsh -c \"$XSH_LANDLOCK_WRAPPER\" sh \"$@\"; else exec /xsh -c \"$XSH_LANDLOCK_WRAPPER\" sh \"$@\"; fi\n"
   "' sh \"$cmd\"\n";
 
 /* Setup script for `isolated -o': the whole outside filesystem stays
@@ -448,7 +486,7 @@ static const char xsh_isolated_open_setup[] =
   "cd \"$origcwd\"\n"
   "export XSH_ISOLATED=1 XSH_ISOLATED_OPEN=1\n"
   "if [ -n \"$cmd\" ]; then set -- \"$selfexe\" -c \"$cmd\"; else set -- \"$selfexe\"; fi\n"
-  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$@\"; else exec \"$@\"; fi\n";
+  "if command -v setpriv >/dev/null 2>&1; then exec setpriv --bounding-set=-all --inh-caps=-all --no-new-privs \"$selfexe\" -c '__xsh_landlock_apply open \"$1\" && shift && exec \"$@\"' sh \"$sandbox\" \"$@\"; else exec \"$selfexe\" -c '__xsh_landlock_apply open \"$1\" && shift && exec \"$@\"' sh \"$sandbox\" \"$@\"; fi\n";
 
 int
 helpx_builtin (WORD_LIST *list)
@@ -985,6 +1023,328 @@ xsh_sandbox_dir (void)
     }
   (void)chmod (sandbox, 0700);
   return (sandbox);
+}
+
+
+#if defined (__linux__)
+
+/* Fallbacks for builds without <linux/landlock.h> (Landlock ABI 2 values)
+   and for syscall numbers on common architectures. */
+# ifndef LANDLOCK_CREATE_RULESET_VERSION
+#  define LANDLOCK_CREATE_RULESET_VERSION (1U << 0)
+# endif
+# ifndef LANDLOCK_RULE_PATH_BENEATH
+#  define LANDLOCK_RULE_PATH_BENEATH 1
+# endif
+# ifndef LANDLOCK_ACCESS_FS_EXECUTE
+#  define LANDLOCK_ACCESS_FS_EXECUTE (1ULL << 0)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_WRITE_FILE
+#  define LANDLOCK_ACCESS_FS_WRITE_FILE (1ULL << 1)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_READ_FILE
+#  define LANDLOCK_ACCESS_FS_READ_FILE (1ULL << 2)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_READ_DIR
+#  define LANDLOCK_ACCESS_FS_READ_DIR (1ULL << 3)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_REMOVE_DIR
+#  define LANDLOCK_ACCESS_FS_REMOVE_DIR (1ULL << 4)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_REMOVE_FILE
+#  define LANDLOCK_ACCESS_FS_REMOVE_FILE (1ULL << 5)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_CHAR
+#  define LANDLOCK_ACCESS_FS_MAKE_CHAR (1ULL << 6)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_DIR
+#  define LANDLOCK_ACCESS_FS_MAKE_DIR (1ULL << 7)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_REG
+#  define LANDLOCK_ACCESS_FS_MAKE_REG (1ULL << 8)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_SOCK
+#  define LANDLOCK_ACCESS_FS_MAKE_SOCK (1ULL << 9)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_FIFO
+#  define LANDLOCK_ACCESS_FS_MAKE_FIFO (1ULL << 10)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_BLOCK
+#  define LANDLOCK_ACCESS_FS_MAKE_BLOCK (1ULL << 11)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_MAKE_SYM
+#  define LANDLOCK_ACCESS_FS_MAKE_SYM (1ULL << 12)
+# endif
+# ifndef LANDLOCK_ACCESS_FS_REFER
+#  define LANDLOCK_ACCESS_FS_REFER (1ULL << 13)
+# endif
+# if !defined (XSH_HAVE_LANDLOCK_H) && !defined (LANDLOCK_ACCESS_FS_IOCTL_DEV)
+#  define LANDLOCK_ACCESS_FS_IOCTL_DEV (1ULL << 14)
+# endif
+# if !defined (SYS_landlock_create_ruleset)
+#  define SYS_landlock_create_ruleset 444
+# endif
+# if !defined (SYS_landlock_add_rule)
+#  define SYS_landlock_add_rule 445
+# endif
+# if !defined (SYS_landlock_restrict_self)
+#  define SYS_landlock_restrict_self 446
+# endif
+# ifndef O_PATH
+#  define O_PATH 010000000
+# endif
+# ifndef O_CLOEXEC
+#  define O_CLOEXEC 02000000
+# endif
+# ifndef PR_SET_NO_NEW_PRIVS
+#  define PR_SET_NO_NEW_PRIVS 38
+# endif
+
+# if !defined (XSH_HAVE_LANDLOCK_H)
+struct xsh_landlock_ruleset_attr
+{
+  unsigned long long handled_access_fs;
+};
+
+struct xsh_landlock_path_beneath_attr
+{
+  unsigned long long allowed_access;
+  int parent_fd;
+} __attribute__ ((packed));
+
+typedef struct xsh_landlock_ruleset_attr xsh_landlock_ruleset_attr_t;
+typedef struct xsh_landlock_path_beneath_attr xsh_landlock_path_beneath_attr_t;
+# else
+typedef struct landlock_ruleset_attr xsh_landlock_ruleset_attr_t;
+typedef struct landlock_path_beneath_attr xsh_landlock_path_beneath_attr_t;
+# endif
+
+static unsigned long long
+xsh_landlock_read_mask (void)
+{
+  return (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR);
+}
+
+static unsigned long long
+xsh_landlock_truncate_mask (int abi)
+{
+  unsigned long long mask = 0;
+
+#if defined (LANDLOCK_ACCESS_FS_TRUNCATE)
+  if (abi >= 5)
+    mask |= LANDLOCK_ACCESS_FS_TRUNCATE;
+#else
+  (void)abi;
+#endif
+  return (mask);
+}
+
+static unsigned long long
+xsh_landlock_ioctl_mask (int abi)
+{
+  unsigned long long mask = 0;
+
+#if defined (LANDLOCK_ACCESS_FS_IOCTL_DEV)
+  if (abi >= 3)
+    mask |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+#else
+  (void)abi;
+#endif
+  return (mask);
+}
+
+/* Everything the sandbox itself may do: read, write, execute, create,
+   remove, rename/link within the writable hierarchy. */
+static unsigned long long
+xsh_landlock_write_mask (int abi)
+{
+  unsigned long long mask;
+
+  mask = LANDLOCK_ACCESS_FS_WRITE_FILE |
+         LANDLOCK_ACCESS_FS_REMOVE_DIR |
+         LANDLOCK_ACCESS_FS_REMOVE_FILE;
+
+  if (abi <= 1)
+    mask |= (1ULL << 6) | (1ULL << 7);   /* CREATE_FILE | CREATE_DIR (ABI 1) */
+  else
+    mask |= LANDLOCK_ACCESS_FS_MAKE_CHAR |
+            LANDLOCK_ACCESS_FS_MAKE_DIR |
+            LANDLOCK_ACCESS_FS_MAKE_REG |
+            LANDLOCK_ACCESS_FS_MAKE_SOCK |
+            LANDLOCK_ACCESS_FS_MAKE_FIFO |
+            LANDLOCK_ACCESS_FS_MAKE_BLOCK |
+            LANDLOCK_ACCESS_FS_MAKE_SYM |
+            LANDLOCK_ACCESS_FS_REFER;
+
+  mask |= xsh_landlock_truncate_mask (abi);
+  mask |= xsh_landlock_ioctl_mask (abi);
+  return (mask);
+}
+
+static unsigned long long
+xsh_landlock_full_mask (int abi)
+{
+  return (xsh_landlock_read_mask () |
+          LANDLOCK_ACCESS_FS_EXECUTE |
+          xsh_landlock_write_mask (abi));
+}
+
+static unsigned long long
+xsh_landlock_dev_mask (int abi)
+{
+  return (xsh_landlock_read_mask () |
+          LANDLOCK_ACCESS_FS_EXECUTE |
+          LANDLOCK_ACCESS_FS_WRITE_FILE |
+          xsh_landlock_truncate_mask (abi) |
+          xsh_landlock_ioctl_mask (abi));
+}
+
+static int
+xsh_landlock_add_path (int ruleset_fd, const char *path,
+                       unsigned long long mask, int required)
+{
+  xsh_landlock_path_beneath_attr_t attr;
+  int path_fd;
+
+  if (mask == 0)
+    return (0);
+
+  path_fd = open (path, O_PATH | O_CLOEXEC);
+  if (path_fd < 0)
+    {
+      if (!required && errno == ENOENT)
+        return (0);
+      builtin_error (_("Landlock: cannot open %s: %s"), path, strerror (errno));
+      return (-1);
+    }
+
+  attr.allowed_access = mask;
+  attr.parent_fd = path_fd;
+  if (syscall (SYS_landlock_add_rule, ruleset_fd,
+               LANDLOCK_RULE_PATH_BENEATH, &attr, 0) != 0)
+    {
+      int e = errno;
+      (void)close (path_fd);
+      builtin_error (_("Landlock: cannot allow %s: %s"), path, strerror (e));
+      return (-1);
+    }
+
+  (void)close (path_fd);
+  return (0);
+}
+
+#endif /* __linux__ */
+
+/* Apply a deny-by-default Landlock ruleset to the current process.
+   Closed mode (after chroot): read/execute everywhere in the assembled
+   root, full access to the sandbox (/home/user) and /tmp, device access
+   under /dev.  Open mode: read/execute on /, full access only under the
+   host sandbox path, device access under /dev.  Returns EXECUTION_SUCCESS
+   or EXECUTION_FAILURE (callers must refuse to run the command then). */
+static int
+xsh_landlock_apply (int open_mode, const char *sandbox)
+{
+#if defined (__linux__) && defined (SYS_landlock_create_ruleset) && \
+    defined (SYS_landlock_add_rule) && defined (SYS_landlock_restrict_self)
+  xsh_landlock_ruleset_attr_t attr;
+  unsigned long long read_exec_mask, full_mask, dev_mask;
+  int abi, ruleset_fd;
+
+  abi = (int)syscall (SYS_landlock_create_ruleset, (void *)0, 0,
+                      LANDLOCK_CREATE_RULESET_VERSION);
+  if (abi < 0)
+    {
+      builtin_error (_("Landlock: unavailable on this kernel: %s"),
+                     strerror (errno));
+      return (EXECUTION_FAILURE);
+    }
+
+  read_exec_mask = xsh_landlock_read_mask () | LANDLOCK_ACCESS_FS_EXECUTE;
+  full_mask = xsh_landlock_full_mask (abi);
+  dev_mask = xsh_landlock_dev_mask (abi);
+
+  attr.handled_access_fs = read_exec_mask | full_mask | dev_mask;
+  ruleset_fd = (int)syscall (SYS_landlock_create_ruleset, &attr,
+                             sizeof (attr), 0);
+  if (ruleset_fd < 0)
+    {
+      builtin_error (_("Landlock: cannot create ruleset: %s"),
+                     strerror (errno));
+      return (EXECUTION_FAILURE);
+    }
+
+  if (xsh_landlock_add_path (ruleset_fd, "/", read_exec_mask, 1) != 0)
+    goto fail;
+  if (xsh_landlock_add_path (ruleset_fd, sandbox, full_mask, 1) != 0)
+    goto fail;
+  if (!open_mode)
+    {
+      if (xsh_landlock_add_path (ruleset_fd, "/tmp", full_mask, 1) != 0)
+        goto fail;
+      if (xsh_landlock_add_path (ruleset_fd, "/proc", read_exec_mask, 0) != 0)
+        goto fail;
+    }
+  if (xsh_landlock_add_path (ruleset_fd, "/dev", dev_mask, 1) != 0)
+    goto fail;
+
+  if (prctl (PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
+    {
+      builtin_error (_("Landlock: cannot set no_new_privs: %s"),
+                     strerror (errno));
+      goto fail;
+    }
+
+  if (syscall (SYS_landlock_restrict_self, ruleset_fd, 0) != 0)
+    {
+      builtin_error (_("Landlock: cannot restrict process: %s"),
+                     strerror (errno));
+      goto fail;
+    }
+
+  (void)close (ruleset_fd);
+  return (EXECUTION_SUCCESS);
+
+fail:
+  (void)close (ruleset_fd);
+  return (EXECUTION_FAILURE);
+#else
+  (void)open_mode;
+  (void)sandbox;
+  builtin_error (_("Landlock: unavailable on this system"));
+  return (EXECUTION_FAILURE);
+#endif
+}
+
+int
+xsh_landlock_apply_builtin (WORD_LIST *list)
+{
+  const char *sandbox;
+  int open_mode;
+
+  if (list == 0 || list->word == 0)
+    {
+      builtin_usage ();
+      return (EX_USAGE);
+    }
+
+  if (STREQ (list->word->word, "closed") && list->next == 0)
+    {
+      open_mode = 0;
+      sandbox = "/home/user";
+    }
+  else if (STREQ (list->word->word, "open") && list->next != 0 &&
+           list->next->next == 0)
+    {
+      open_mode = 1;
+      sandbox = list->next->word->word;
+    }
+  else
+    {
+      builtin_usage ();
+      return (EX_USAGE);
+    }
+
+  return (xsh_landlock_apply (open_mode, sandbox));
 }
 
 /* Run CODE (a single command line) inside the sandbox without ever

@@ -79,7 +79,13 @@ isolated [-o] [command ...]
     (created with mode 0700 if necessary).  The command is started with
     `unshare --user --map-root-user --mount`, then a small setup script
     prepares the mount namespace before an inner xsh executes the command.
-    If `unshare`/user namespaces are unavailable, the command is not run.
+    If `unshare`/user namespaces or Landlock are unavailable, the command
+    is not run.  Before the inner command executes, a deny-by-default
+    Landlock ruleset is applied to the sandboxed process: in closed mode
+    it may read/execute the assembled system root, write only in the
+    sandbox and `/tmp`, and use `/dev` devices; in open mode it may
+    read/execute the host filesystem but write only inside the sandbox
+    (plus `/dev`).  Everything not declared is denied by the kernel.
 
     Without `-o` the sandbox is closed: a minimal root is assembled with
     read-only bind mounts of the system directories (`/usr`, `/lib`,
@@ -104,7 +110,10 @@ isolated [-o] [command ...]
     file descriptors, and drops capabilities (`setpriv` when available,
     including `--no-new-privs`) before running the inner command, so
     sandboxed code cannot remount the outside filesystem read-write or
-    regain privileges.  Mini-shell (`-s`/`-so`) lines are executed inside
+    regain privileges.  Landlock then adds a deny-by-default layer on
+    top of the mount namespace/chroot: the kernel itself refuses any
+    filesystem access that was not explicitly declared for the sandbox
+    process (already-open standard descriptors are unaffected).  Mini-shell (`-s`/`-so`) lines are executed inside
     the sandbox rather than parsed by the calling shell, so their
     redirections apply inside the sandbox.
 
