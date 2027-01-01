@@ -83,8 +83,11 @@ isolated [-o] [command ...]
 
     Without `-o` the sandbox is closed: a minimal root is assembled with
     read-only bind mounts of the system directories (`/usr`, `/lib`,
-    `/lib64`, `/bin`, `/sbin`, `/etc`, `/dev`), a fresh tmpfs `/tmp`, and
-    the sandbox bind-mounted at `/home/user`; the process is then chrooted
+    `/lib64`, `/bin`, `/sbin`, `/dev`), a generated minimal `/etc`
+    (synthetic `passwd`, `group`, `hosts`, and `nsswitch.conf`, plus only
+    narrow system data such as alternatives and CA certificates), a fresh
+    tmpfs `/tmp`, and the sandbox bind-mounted at `/home/user`; the process
+    is then chrooted
     there.  Inside, your home/working directory is the sandbox, the host
     filesystem is unreachable, and writes are only possible inside the
     sandbox (and the private `/tmp`).  For example, `isolated ls` lists

@@ -91,7 +91,9 @@ Run a command in a sandbox.
 
 Creates and uses ~/.config/xsh/sandbox as the sandbox directory.  Without
 -o, COMMAND runs in an isolated mount namespace and chroot where only the
-sandbox (plus read-only system directories) is visible.  With -o, COMMAND
+sandbox (plus read-only system directories and a generated minimal /etc)
+is visible; the host /etc/passwd and other host configuration files are
+not exposed.  With -o, COMMAND
 may view the outside filesystem, but everything outside the sandbox is
 mounted read-only.  With no COMMAND, an interactive xsh is started in the
 selected mode.  Standard streams redirected to regular files are
@@ -381,7 +383,9 @@ xsh_self_exe (void)
    Arguments: $1 = host sandbox directory, $2 = host xsh binary, $3 = command.
    Only the sandbox (bind-mounted at /home/user) is writable; the system
    directories are bind-mounted read-only and the host root is not reachable
-   after the chroot, so the command cannot leave the sandbox. */
+   after the chroot, so the command cannot leave the sandbox.  /etc is
+   generated inside the temporary root rather than bind-mounted from the
+   host, so account databases such as the host /etc/passwd stay outside. */
 static const char xsh_isolated_setup[] =
   "PATH=/usr/sbin:/usr/bin:/bin:/sbin\n"
   "export PATH\n"
@@ -393,12 +397,27 @@ static const char xsh_isolated_setup[] =
   "root=$(mktemp -d)\n"
   "mkdir -p \"$root/usr\" \"$root/lib\" \"$root/lib64\" \"$root/bin\" \"$root/sbin\" \"$root/etc\" \"$root/dev\" \"$root/proc\" \"$root/tmp\" \"$root/home/user\"\n"
   ": > \"$root/xsh\"\n"
-  "for d in usr lib lib64 bin sbin etc; do\n"
+  "for d in usr lib lib64 bin sbin; do\n"
   "  if [ -e \"/$d\" ]; then\n"
   "    mount --rbind \"/$d\" \"$root/$d\" 2>/dev/null || mount --bind \"/$d\" \"$root/$d\" 2>/dev/null || true\n"
   "    mount -o remount,ro,bind \"$root/$d\" 2>/dev/null || true\n"
   "  fi\n"
   "done\n"
+  "home_prefix=${sandbox%/.config/xsh/sandbox}\n"
+  "user_name=${home_prefix##*/}\n"
+  "case \"$user_name\" in ''|.|/|*[!A-Za-z0-9_.-]*) user_name=user;; esac\n"
+  "printf '%s\n' 'root:x:0:0:root:/root:/bin/sh' \"$user_name:x:0:0:$user_name:/home/user:/bin/sh\" > \"$root/etc/passwd\"\n"
+  "if [ \"$user_name\" != nobody ]; then printf '%s\n' 'nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin' >> \"$root/etc/passwd\"; fi\n"
+  "printf '%s\n' 'root:x:0:' \"$user_name:x:0:\" 'nogroup:x:65534:' > \"$root/etc/group\"\n"
+  "printf '%s\n' '127.0.0.1 localhost' '::1 localhost ip6-localhost ip6-loopback' > \"$root/etc/hosts\"\n"
+  "printf '%s\n' 'passwd: files' 'group: files' 'hosts: files dns' > \"$root/etc/nsswitch.conf\"\n"
+  "ln -sfn /usr/share/zoneinfo/UTC \"$root/etc/localtime\" 2>/dev/null || true\n"
+  ": > \"$root/etc/resolv.conf\"\n"
+  "if [ -r /etc/resolv.conf ]; then grep -E '^[[:space:]]*(nameserver|search|domain|options)[[:space:]]+' /etc/resolv.conf > \"$root/etc/resolv.conf\" 2>/dev/null || true; fi\n"
+  "mkdir -p \"$root/etc/alternatives\" \"$root/etc/ssl/certs\"\n"
+  "if [ -d /etc/alternatives ]; then mount --bind /etc/alternatives \"$root/etc/alternatives\" 2>/dev/null || true; mount -o remount,ro,bind \"$root/etc/alternatives\" 2>/dev/null || true; fi\n"
+  "if [ -d /etc/ssl/certs ]; then mount --bind /etc/ssl/certs \"$root/etc/ssl/certs\" 2>/dev/null || true; mount -o remount,ro,bind \"$root/etc/ssl/certs\" 2>/dev/null || true; fi\n"
+  "if [ -f /etc/ld.so.cache ]; then : > \"$root/etc/ld.so.cache\"; mount --bind /etc/ld.so.cache \"$root/etc/ld.so.cache\" 2>/dev/null || true; mount -o remount,ro,bind \"$root/etc/ld.so.cache\" 2>/dev/null || true; fi\n"
   "if [ -e /dev ]; then mount --bind /dev \"$root/dev\" 2>/dev/null || true; fi\n"
   "mount --bind \"$sandbox\" \"$root/home/user\"\n"
   "mount --bind \"$selfexe\" \"$root/xsh\"\n"
